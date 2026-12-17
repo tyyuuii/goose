@@ -1,0 +1,210 @@
+# Builds Goose for Termux (Android aarch64) natively inside the official
+# Termux Docker image on an aarch64 GitHub runner, then publishes the archive
+# as a GitHub release named after the upstream aardappel/goose version.
+#
+# Each run first syncs this fork's main branch with upstream aardappel/goose,
+# then looks for the latest upstream version tag (e.g. v2026.6). If this fork
+# does not have a release with the Termux archive for that version yet, it
+# builds the synced main branch (which includes Termux build fixes landed
+# after the release tag) and publishes it under that version tag. Use
+# workflow_dispatch with force=true to rebuild and replace the current
+# version's archive.
+
+name: Termux build and release
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 2 * * *'   # daily at 02:00 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and replace the release asset even if it exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: termux-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync with aardappel/goose
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Merge upstream master into main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/aardappel/goose.git
+          git fetch upstream master --tags --force
+
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "main already contains upstream/master"
+          else
+            if git merge --ff-only upstream/master; then
+              echo "Fast-forwarded main to upstream/master"
+            else
+              git merge --no-edit -X theirs upstream/master
+            fi
+            git push origin main
+          fi
+
+      - name: Find latest upstream version and check release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          VERSION=$(git tag --list 'v[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)
+          if [ -z "$VERSION" ]; then
+            echo "::error::No upstream version tag found"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          ASSET="goose-${VERSION}-termux-arm64.tar.gz"
+          SHOULD_BUILD=true
+          if [ "$FORCE" = "true" ]; then
+            SHOULD_BUILD=true
+          elif gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "$ASSET"; then
+            echo "Release $VERSION already has $ASSET; skipping build"
+            SHOULD_BUILD=false
+          fi
+          echo "build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+          echo "Latest upstream version: $VERSION (build=$SHOULD_BUILD)"
+
+      - name: Push version tag to fork
+        if: steps.version.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null 2>&1; then
+            git push origin "refs/tags/$VERSION"
+          fi
+
+  build:
+    name: Build Termux binary and release
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.sync.outputs.version }}
+
+    steps:
+      - name: Checkout synced main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          submodules: recursive
+
+      # The Termux container runs as a non-root user with a different uid than
+      # the runner; make the mounted workspace writable for it.
+      - name: Prepare workspace for Termux container
+        run: chmod -R a+rwX "$PWD"
+
+      - name: Build Goose inside Termux aarch64 Docker
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD":/work \
+            -w /work \
+            -e TERMUX_MAIN_PACKAGE_FORMAT=debian \
+            -e "VERSION=${VERSION}" \
+            termux/termux-docker:aarch64 \
+            bash -lc '
+              set -euo pipefail
+              export PATH="/data/data/com.termux/files/usr/bin:$PATH"
+
+              apt-get update -y
+              apt-get install -y --no-install-recommends \
+                clang cmake make ninja git file
+
+              cmake -S . -B build \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DGOOSE_VERSION="$VERSION"
+              cmake --build build --parallel "$(nproc)"
+
+              file build/goose
+              readelf -h build/goose | grep -E "Class|Machine|Type"
+              ./build/goose --version
+
+              OUT="dist/goose-${VERSION}-termux-arm64"
+              mkdir -p "$OUT"
+              cp build/goose "$OUT/goose"
+              cp -r build/tcclib "$OUT/tcclib"
+              cp -r stdlib "$OUT/stdlib"
+              cp -r docs "$OUT/docs"
+              cp -r samples "$OUT/samples"
+              rm -rf "$OUT/samples/run_samples.py" "$OUT/samples/expected"
+              cp README.md LICENSE "$OUT/"
+
+              tar -czf "goose-${VERSION}-termux-arm64.tar.gz" -C dist "goose-${VERSION}-termux-arm64"
+              ls -la "goose-${VERSION}-termux-arm64.tar.gz"
+            '
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: goose-${{ needs.sync.outputs.version }}-termux-arm64
+          path: goose-${{ needs.sync.outputs.version }}-termux-arm64.tar.gz
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.sync.outputs.version }}
+        run: |
+          set -euo pipefail
+          ASSET="goose-${TAG}-termux-arm64.tar.gz"
+          DIR="goose-${TAG}-termux-arm64"
+          cat > release-notes.md <<EOF
+          Termux (Android aarch64) build of Goose ${TAG}, built from the fork's
+          main synced with aardappel/goose, natively in Termux inside the official
+          termux/termux-docker:aarch64 image on GitHub Actions.
+
+          Unpack and put the directory on PATH:
+
+              tar xzf ${ASSET}
+              export PATH="\$PWD/${DIR}:\$PATH"
+              goose --version
+
+          The archive contains the compiler, the standard library, TinyCC runtime
+          files, docs and samples.
+          EOF
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" \
+              --title "Goose ${TAG} for Termux (Android arm64)" \
+              --notes-file release-notes.md \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$ASSET" \
+              --verify-tag \
+              --title "Goose ${TAG} for Termux (Android arm64)" \
+              --notes-file release-notes.md \
+              --repo "$GITHUB_REPOSITORY"
+          fi
