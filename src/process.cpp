@@ -30,8 +30,12 @@
 
 namespace goose {
 
-ProcessResult RunProcess(const vector<string> &argv, const string &cwd, bool echo) {
+ProcessResult RunProcess(const vector<string> &argv, const string &cwd, bool echo, bool progress) {
     ProcessResult r;
+    if (argv.empty()) {
+        r.output = "cannot start (nothing)";
+        return r;
+    }
     vector<const char *> args;
     for (auto &a : argv) args.push_back(a.c_str());
     args.push_back(nullptr);
@@ -43,17 +47,25 @@ ProcessResult RunProcess(const vector<string> &argv, const string &cwd, bool ech
                    subprocess_option_search_user_path | subprocess_option_enable_async |
                    subprocess_option_no_window;
     subprocess_s p;
-    if (subprocess_create_ex(args.data(), options, nullptr, cwd.empty() ? nullptr : cwd.c_str(),
-                             &p)) {
-        // subprocess.h leaves the reason in GetLastError on Windows, in
-        // errno elsewhere.
-        auto what = cat("cannot start ", argv.empty() ? string("(nothing)") : argv[0]);
-        #ifdef _WIN32
-            r.output = cat(what, " (Windows error ", (unsigned)GetLastError(), ")");
-        #else
-            r.output = cat(what, ": ", strerror(errno));
-        #endif
-        return r;
+    {
+        // On platforms without pipe2(O_CLOEXEC), setting the pipe flags
+        // and spawning must not overlap another spawn in this process.
+        // Only serialize launch, not the compiler processes themselves.
+        static mutex spawn_mutex;
+        lock_guard lock(spawn_mutex);
+        if (subprocess_create_ex(args.data(), options, nullptr, cwd.empty() ? nullptr : cwd.c_str(),
+                                 &p)) {
+            // subprocess.h leaves the reason in GetLastError on Windows, in
+            // errno elsewhere. Read it before unlocking.
+            #ifdef _WIN32
+                auto error = (unsigned)GetLastError();
+                r.output = cat("cannot start ", argv[0], " (Windows error ", error, ")");
+            #else
+                auto error = errno;
+                r.output = cat("cannot start ", argv[0], ": ", strerror(error));
+            #endif
+            return r;
+        }
     }
     r.started = true;
     // No input is sent. Give the child EOF before reading its output, since
@@ -62,11 +74,19 @@ ProcessResult RunProcess(const vector<string> &argv, const string &cwd, bool ech
     p.stdin_file = nullptr;
     char buf[4096];
     for (;;) {
+        #ifndef _WIN32
+            errno = 0;
+        #endif
         auto n = subprocess_read_stdout(&p, buf, sizeof buf);
-        if (!n) break;
+        if (!n) {
+            #ifndef _WIN32
+                if (errno == EINTR) continue;
+            #endif
+            break;
+        }
         r.output.append(buf, n);
         if (echo) fwrite(buf, 1, n, stderr);
-        ProgressOutput(buf, n);
+        if (progress) ProgressOutput(buf, n);
     }
     int code = -1;
     if (subprocess_join(&p, &code)) code = -1;
@@ -245,13 +265,21 @@ string CommandLineText(const vector<string> &argv) {
             s += a;
             continue;
         }
-        // Backslashes stand, as Windows paths are full of them and only a
-        // quote needs the escape on either platform's reading.
+        // Backslashes stand unless they precede a quote (including the closing
+        // one), where both Windows and POSIX command-line rules escape them.
         s += '"';
+        size_t bs = 0;
         for (auto c : a) {
-            if (c == '"') s += '\\';
+            if (c == '\\') {
+                bs++;
+                continue;
+            }
+            if (c == '"') s.append(bs * 2 + 1, '\\');
+            else s.append(bs, '\\');
+            bs = 0;
             s += c;
         }
+        s.append(bs * 2, '\\');
         s += '"';
     }
     return s;

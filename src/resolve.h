@@ -60,6 +60,12 @@ inline void ResolveTypeNames(Ast &ast) {
     // may be shared with a `const` copy of its node (Ast::ConstOf), which is
     // classified on its own, so the arguments are copied out of it.
     for (auto t : ast.alltypes) {
+        if (t->kind == TY_GENERIC && t->named->integerparam && !t->named->expansionbinding) {
+            auto nm = t->named;
+            ErrorAt(t, nm, cat("integer generic parameter ", nm->name, " is a value, not a type"), nm->name);
+            MakeUnknown(t, nm, nm->name);
+            continue;
+        }
         if (t->kind != TY_UNRESOLVED) continue;
         auto nm = t->named;
         if (auto s = ast.LookupStruct(nm->name, nm->ns)) {
@@ -80,7 +86,7 @@ inline void ResolveTypeNames(Ast &ast) {
             t->enu = d;
         } else if (!ast.LookupAlias(nm->name, nm->ns)) {
             if (SplitName(nm->name, nm->ns).qualified) {
-                ErrorAt(t, nm, cat("unknown type: ", nm->name), nm->name);
+                ErrorAt(t, nm, cat("unknown type: ", nm->name), nm->written.empty() ? nm->name : nm->written);
                 MakeUnknown(t, nm, nm->name);
             } else {
                 t->kind = TY_GENERIC;  // Keeps its TypeName detail, varmode included.
@@ -108,7 +114,7 @@ inline void ResolveTypeNames(Ast &ast) {
                     if (generics)
                         for (auto &g : *generics)
                             if (g.name == nm->name) return;
-                    ErrorAt(t, nm, cat("unknown type: ", nm->name), nm->name);
+                    ErrorAt(t, nm, cat("unknown type: ", nm->name), nm->written.empty() ? nm->name : nm->written);
                     MakeUnknown(t, nm, nm->name);
                     break;
                 }
@@ -137,6 +143,7 @@ inline void ResolveTypeNames(Ast &ast) {
     // and enum declarations are boundaries: their fields may refer back to
     // the declaration legally, and are checked by the layout/lifetime passes.
     unordered_map<SAlias *, int> aliasstate;  // 1 visiting, 2 complete.
+    vector<TypeExpr *> targets;
     function<void(TypeExpr *)> checkaliases = [&](TypeExpr *t) {
         auto each = [&](const vector<TypeExpr *> &ts) {
             for (auto child : ts) checkaliases(child);
@@ -155,6 +162,7 @@ inline void ResolveTypeNames(Ast &ast) {
                 aliasstate[a] = 1;
                 checkaliases(a->type);
                 aliasstate[a] = 2;
+                if (a->type->kind == TY_UNRESOLVED) targets.push_back(a->type);
                 break;
             }
             case TY_ARRAY: checkaliases(t->arr->sub); break;
@@ -173,17 +181,16 @@ inline void ResolveTypeNames(Ast &ast) {
     // type (sharing its detail), keeping its own source line for diagnostics.
     // A `..` on the use gets a fresh detail with the flag set instead. Either
     // way the node is marked as an alias use (TypeExpr::aliasuse).
-    for (auto t : ast.alltypes) {
-        if (t->kind != TY_UNRESOLVED) continue;
+    auto substitute = [&](TypeExpr *t) {
         auto use = t->named;
         // The use names the alias, whatever else it says wrongly.
         if (!use->args.empty())
             ErrorAt(t, use, cat("type alias ", use->name, " takes no type arguments"));
-        auto target = t;
-        for (auto depth = 0; target->kind == TY_UNRESOLVED; depth++) {
-            assert(depth <= (int)ast.aliases.size());   // checkaliases ended every cycle.
-            target = ast.LookupAlias(target->named->name, target->named->ns)->type;
-        }
+        auto firstalias = ast.LookupAlias(use->name, use->ns);
+        auto target = firstalias->type;
+        assert(target->kind != TY_UNRESOLVED);
+        auto cq = t->cq || target->cq;
+        auto lq = t->lq || target->lq;
         auto varmode = use->varmode;
         if (varmode && target->kind == TY_ENUM && target->enu->varmode) {
             ErrorAt(t, use, "type is already variable-mode");
@@ -203,15 +210,22 @@ inline void ResolveTypeNames(Ast &ast) {
             d->varmode = true;
             t->kind = TY_ENUM;
             t->enu = d;
+            t->cq = cq;
+            t->lq = lq;
         } else {
             auto line = t->line;
-            auto cq = t->cq;
             *t = *target;
             t->line = line;
-            t->cq = t->cq || cq;   // `const Alias` keeps its qualifier.
+            t->cq = cq;   // `const` on the use or any alias in the chain stays.
+            t->lq = lq;   // And so does `linear`.
         }
-        t->aliasuse = true;
-    }
+        t->aliasuse = firstalias;
+    };
+    // Resolve alias chains in the cycle check's postorder. Each use then
+    // reaches its fully resolved target in one step, even for forward names.
+    for (auto t : targets) substitute(t);
+    for (auto a : ast.aliases) if (a->type->kind == TY_UNRESOLVED) substitute(a->type);
+    for (auto t : ast.alltypes) if (t->kind == TY_UNRESOLVED) substitute(t);
 
     // Variant lookup runs last, when every ADT name is resolved.
     for (auto t : ast.alltypes) {

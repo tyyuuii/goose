@@ -10,23 +10,44 @@ namespace goose {
 // nested block's locals are not in scope yet, and its tail may be unreachable.
 inline bool TypeCheck::IsValuelessTail(const Node *n) {
     size_t visited = 0;
-    vector<pair<int, TypeExpr *>> bindings;
-    function<TypeExpr *(TypeExpr *)> shape = [&](TypeExpr *t) -> TypeExpr * {
+    // A field's type can name a generic of its enclosing declaration.
+    // Follow only the names needed to see the nested source's shape, not
+    // an instantiation (which could report errors in an unreachable tail).
+    struct Shape {
+        TypeExpr *type;
+        const Shape *owner = nullptr;
+    };
+    vector<pair<int, Shape>> bindings;
+    function<Shape(Shape)> shape = [&](Shape s) -> Shape {
         set<TypeExpr *> seen;
-        while (t && t->kind == TY_GENERIC) {
-            if (!seen.insert(t).second) return nullptr;
-            auto id = t->named->expansionbinding;
-            if (!id) { t = LookupBindingOuter(t->named->name); continue; }
-            auto found = find_if(bindings.rbegin(), bindings.rend(),
-                                 [&](auto &b) { return b.first == id; });
-            t = found == bindings.rend() ? nullptr : found->second;
+        while (s.type && s.type->kind == TY_GENERIC) {
+            if (!seen.insert(s.type).second) return {};
+            auto name = s.type->named->name;
+            if (auto id = s.type->named->expansionbinding) {
+                auto found = find_if(bindings.rbegin(), bindings.rend(),
+                                     [&](auto &b) { return b.first == id; });
+                if (found == bindings.rend()) return {};
+                s = found->second;
+            } else if (s.owner) {
+                auto o = s.owner->type;
+                if (o->kind == TY_VARIANT) o = o->var->adt;
+                auto &params = o->kind == TY_STRUCT ? o->struc->st->generics : o->enu->en->generics;
+                auto &args = o->kind == TY_STRUCT ? o->struc->args : o->enu->args;
+                auto p = find_if(params.begin(), params.end(), [&](auto &g) { return g.name == name; });
+                if (p == params.end() || args.size() != params.size()) return {};
+                s = { args[p - params.begin()], s.owner->owner };
+            } else {
+                s.type = LookupBindingOuter(name);
+            }
         }
+        auto t = s.type;
         if (t && t->kind == TY_VARIANT && !t->var->variant) {
-            auto owner = shape(t->var->adt);
-            auto v = owner && owner->kind == TY_ENUM ? owner->enu->en->FindVariant(t->var->name) : nullptr;
-            return v ? ast.VariantTypeOf(owner, v, t->line) : nullptr;
+            auto owner = shape({ t->var->adt, s.owner });
+            auto e = owner.type;
+            auto v = e && e->kind == TY_ENUM ? e->enu->en->FindVariant(t->var->name) : nullptr;
+            return { v ? ast.VariantTypeOf(e, v, t->line) : nullptr, owner.owner };
         }
-        return t;
+        return s;
     };
     function<bool(const Node *)> walk;
     auto arms = [&](const vector<MatchArm> &as) {
@@ -39,32 +60,39 @@ inline bool TypeCheck::IsValuelessTail(const Node *n) {
         // Normal expansion diagnoses an oversized reachable source. The
         // shape walk must stay bounded even for a tail never reached.
         if (++visited > ExpansionClone::MAXNODES) return false;
+        if (Is<While>(x) || Is<ForLoop>(x)) return true;
         if (auto fi = Is<IfExpr>(x))
             return !fi->elseb || walk(fi->thenb) || walk(fi->elseb);
         if (auto m = Is<MatchExpr>(x)) return arms(m->arms);
         if (auto cf = Is<ConstFor>(x)) {
-            auto entry = [&](TypeExpr *t = nullptr) {
-                if (t) bindings.push_back({ cf->bindings.back(), t });
+            auto entry = [&](Shape s = {}) {
+                if (s.type) bindings.push_back({ cf->bindings.back(), s });
                 auto result = arms(cf->arms);
-                if (t) bindings.pop_back();
+                if (s.type) bindings.pop_back();
                 return result;
             };
             if (cf->source == ES_CONSTANTS) return !cf->constants.empty() && entry();
             if (cf->source == ES_TYPES) {
-                for (auto t : cf->types) if (entry(shape(t))) return true;
+                for (auto t : cf->types) if (entry(shape({ t }))) return true;
                 return false;
             }
-            auto t = shape(cf->types[0]);
+            auto source = shape({ cf->types[0] });
+            auto t = source.type;
             if (!t) return false;
             if (cf->source == ES_FIELDS) {
                 auto fields = t->kind == TY_STRUCT ? &t->struc->st->fields
                             : t->kind == TY_VARIANT ? &t->var->variant->fields : nullptr;
-                return fields && any_of(fields->begin(), fields->end(),
-                                        [](const Field &f) { return !f.ispad; }) && entry();
+                if (!fields) return false;
+                for (auto &f : *fields) {
+                    if (f.ispad || f.hidden) continue;
+                    if (cf->bindings.size() == 2) return entry();
+                    if (entry({ f.type, &source })) return true;
+                }
+                return false;
             }
             if (t->kind == TY_ENUM) {
                 for (auto &v : t->enu->en->variants)
-                    if (entry(ast.VariantTypeOf(t, &v, cf->line))) return true;
+                    if (entry({ ast.VariantTypeOf(t, &v, cf->line), source.owner })) return true;
             }
             return false;
         }
@@ -109,7 +137,7 @@ inline Node *TypeCheck::ExpansionConstant(Node *n, set<VarDecl *> &visiting, con
         auto i = ast.New<IntLit>(n->line, v.ival, string_view {}, v.uns);
         // An unannotated named literal keeps its ordinary adaptability.
         // Arithmetic still follows ConstIntValue's evaluation widths.
-        if (auto id = Is<Ident>(n)) {
+        if (auto id = Is<Ident>(n); id && !id->genericint) {
             auto g = ast.LookupGlobal(id->name, id->ns);
             if (g && !g->type && g->defs[0]->constlit) literal = true;
         }
@@ -118,7 +146,11 @@ inline Node *TypeCheck::ExpansionConstant(Node *n, set<VarDecl *> &visiting, con
     }
     if (Is<StrLit>(n) || Is<BoolLit>(n) || Is<FltLit>(n)) return n->Clone(ast);
     if (auto u = Is<Unary>(n); u && u->op == T_MINUS) {
-        if (auto f = Is<FltLit>(u->child)) return ast.New<FltLit>(n->line, -f->val);
+        if (auto f = Is<FltLit>(u->child)) {
+            auto neg = ast.New<FltLit>(n->line, -f->val);
+            neg->fixedtype = f->fixedtype;
+            return neg;
+        }
     }
     if (auto id = Is<Ident>(n)) {
         auto g = ast.LookupGlobal(id->name, id->ns);
@@ -172,7 +204,7 @@ static bool CompareResult(TType op, int cmp) {
 // (ConstIntValue's binary case); an integer beside a float converts (§6.3);
 // booleans and strings take `==` and `!=` only.
 inline bool TypeCheck::ConstComparison(Binary *b) {
-    auto what = "const if condition";
+    auto what = constcondition;
     ConstNames(b->left, what);
     ConstNames(b->right, what);
     Val l, r;
@@ -186,6 +218,14 @@ inline bool TypeCheck::ConstComparison(Binary *b) {
         if (!llit) lf.ck = CK_NONE;
         if (!rlit) rf.ck = CK_NONE;
         auto t = UnifyNumeric(b, b->op, lf, rf, l.type, r.type, true);
+        auto wrapnot = [&](Val &op) {
+            if (!op.notconst) return;
+            if (!FitsIntStorage(op.litlo, false, t->intstorage)) Error(b, ConstsNoFit(op, t));
+            op.ival = WrapStorage(op.ival, t->intstorage);
+            op.uns = t->intstorage == IS_U64 && op.ival < 0;
+        };
+        wrapnot(l);
+        wrapnot(r);
         auto cmp = IsUnsigned(t->intstorage)
             ? ((uint64_t)l.ival > (uint64_t)r.ival) - ((uint64_t)l.ival < (uint64_t)r.ival)
             : (l.ival > r.ival) - (l.ival < r.ival);
@@ -203,7 +243,14 @@ inline bool TypeCheck::ConstComparison(Binary *b) {
             if (isint) return v.uns ? (double)(uint64_t)v.ival : (double)v.ival;
             Error(b, cat(what, " compares a float with ", AConstantKind(c)));
         };
+        auto lf = Is<FltLit>(lc), rf = Is<FltLit>(rc);
+        auto isf32 = [](FltLit *f) { return f && f->fixedtype && f->fixedtype->fltstorage == FS_F32; };
+        auto adapts = [](FltLit *f, bool isint) { return isint || (f && !f->fixedtype); };
         auto lv = value(lc, lint, l), rv = value(rc, rint, r);
+        if ((isf32(lf) && adapts(rf, rint)) || (isf32(rf) && adapts(lf, lint))) {
+            lv = (float)lv;
+            rv = (float)rv;
+        }
         return CompareResult(b->op, (lv > rv) - (lv < rv));
     }
     auto lk = ConstantKind(lc), rk = ConstantKind(rc);
@@ -229,16 +276,21 @@ inline bool TypeCheck::ConstQueryValue(ConstQuery *q) {
         for (auto &f : fields) if (f.name == q->field) return f.defaultval != nullptr;
         Error(q, cat("internal: has_default of unknown field ", q->field));
     }
+    auto what = q->query == Q_SAME ? "same" : "holds_linear";
     TypeExpr *ts[2];
-    for (size_t i = 0; i < 2; i++) {
+    for (size_t i = 0; i < q->types.size(); i++) {
         auto raw = q->types[i];
         ConstNamesIn(raw);
         auto t = Subst(raw);
         // Validation reports an unknown name before it could pass as a generic.
         if (t->kind != TY_FN) ValidateType(t, q->line, VT_POINTEE);
-        if (HasGenerics(t)) Error(q, cat("same requires concrete types, got ", TypeStr(t)));
+        if (HasGenerics(t)) Error(q, cat(what, " requires concrete types, got ", TypeStr(t)));
         ts[i] = t;
     }
+    // Whether a value of the type carries an obligation, or has a part that
+    // does (docs/design/ownership.md 4.1): what a copy of it, or storage
+    // reused under it, would lose track of.
+    if (q->query == Q_HOLDS_LINEAR) return ts[0]->kind != TY_FN && HoldsLinear(ts[0]);
     return TypeEq(ts[0], ts[1]);
 }
 
@@ -262,7 +314,7 @@ inline bool TypeCheck::ConstCondition(Node *n) {
             default: break;
         }
     }
-    auto what = "const if condition";
+    auto what = constcondition;
     if (Is<Ident>(n) || Is<IntLit>(n) || Is<FltLit>(n) || Is<StrLit>(n) || Is<Unary>(n) ||
         Is<Binary>(n)) {
         ConstNames(n, what);
@@ -290,6 +342,18 @@ inline Block *TypeCheck::ExpandSelection(ConstIf *ci) {
     out->origin = ci->Origin();
     out->expansiontrace = ci->expansiontrace;
     if (auto br = SelectBranch(ci)) out->stmts.push_back(br->body);
+    return out;
+}
+
+// A `const assert` in this specialization (const_for.md §11.7): nothing,
+// where its condition holds, and the error its message words where it does
+// not, which the instantiation trace takes to the call that made it so.
+inline Block *TypeCheck::ExpandAssertion(ConstAssert *ca) {
+    Saved<const char *> what(constcondition, "const assert condition");
+    if (!ConstCondition(ca->cond)) Error(ca, ca->msg->val);
+    auto out = ast.New<Block>(ca->line);
+    out->origin = ca->Origin();
+    out->expansiontrace = ca->expansiontrace;
     return out;
 }
 
@@ -323,11 +387,14 @@ inline void TypeCheck::ExpandConstFor(ConstFor *cf, const function<void(Expansio
             // A variant type's payload is a struct-like run of fields (§3.5),
             // reached as a struct's are, on a value of that variant type.
             auto t = ast.PlainOf(types[0]);
-            auto &fields = t->kind == TY_VARIANT ? t->var->variant->fields : GetStructInst(t)->st->fields;
-            for (auto &f : fields) {
-                if (f.ispad) continue;
+            auto run = FieldRuns(t).front();
+            for (size_t i = 0; i < run.fields->size(); i++) {
+                auto &f = (*run.fields)[i];
+                if (f.ispad || f.hidden) continue;
                 entries.push_back({ { cf->bindings[0], ast.New<StrLit>(cf->line, string(f.name)) },
                                     { cf->bindings[1], nullptr, nullptr, t, f.name } });
+                if (cf->bindings.size() == 3)
+                    entries.back().push_back({ cf->bindings[2], nullptr, LoadType((*run.ftypes)[i]) });
                 descriptions.push_back(cat("field ", TypeStr(t), ".", f.name));
             }
         } else if (cf->source == ES_VARIANTS) {

@@ -56,6 +56,13 @@ GOLDEN = [
     ("closures and match arms",
      "fn f() { xs.each(){x=>print(x)}; let n = match k {1=>2,-1 .. 4=>3,_=>3}; }\n",
      "fn f() { xs.each() { x => print(x) }; let n = match k { 1 => 2, -1..4 => 3, _ => 3 }; }\n"),
+    ("yield, an operator in a coroutine and a name outside one",
+     "coro fn c(n:i64)->i64 yield i64 resume E{let a=yield(n+1)as(A,B);yield[n,2][0];yield -n;"
+     "yield;(yield n)+1}\n"
+     "fn f(){yield (1);}\n",
+     "coro fn c(n: i64) -> i64 yield i64 resume E { let a = yield (n + 1) as (A, B); yield [n, 2][0]; yield -n; "
+     "yield; (yield n) + 1 }\n"
+     "fn f() { yield(1); }\n"),
     ("trailing commas added",
      "struct P {\n    x: i64,\n    y: i64\n}\n"
      "enum E {\n    A,\n    B { v: i64 }\n}\n"
@@ -197,6 +204,13 @@ def check_cli(exe, root):
     expect("leaves a formatted file and its time alone",
            code == 0 and int(f.stat().st_mtime) == old, f"exit {code}: {out}{err}")
 
+    sibling = write("collision.goose.format-tmp", "preserve me")
+    target = write("collision.goose", messy)
+    code, out, err = run(exe, [target])
+    expect("leaves an existing temporary file alone",
+           code == 0 and target.read_text() == tidy and sibling.exists() and
+           sibling.read_text() == "preserve me", f"exit {code}: {out}{err}")
+
     # --check lists what is not formatted and writes nothing.
     g = write("two.goose", messy)
     code, out, err = run(exe, ["--check", f, g])
@@ -231,6 +245,19 @@ def check_cli(exe, root):
            code == 2 and "error" in err and bad.read_text() == "fn f( {\n" and
            good.read_text() == tidy, f"exit {code}: {out}{err}")
 
+    # A NUL byte is text the parse rejects, not the file's end that would
+    # leave the rest out of the rewrite. Not nul.goose: NUL is a device name on
+    # Windows, whatever the extension.
+    nul = write("nul_byte.goose", "fn f(){a;}\0\nfn g() {}\n")
+    code, out, err = run(exe, [nul])
+    expect("a file with a NUL byte", code == 2 and "NUL character" in err and
+           nul.read_bytes() == b"fn f(){a;}\0\nfn g() {}\n", f"exit {code}: {out}{err}")
+
+    cr = write("bare_cr.goose", "fn f(){}\r\r\n")
+    code, out, err = run(exe, [cr])
+    expect("a bare CR before CRLF", code == 2 and "carriage return" in err and
+           cr.read_bytes() == b"fn f(){}\r\r\n", f"exit {code}: {out}{err}")
+
     # A read-only file is not replaced.
     ro = write("ro.goose", messy)
     os.chmod(ro, stat.S_IREAD)
@@ -250,6 +277,26 @@ def check_cli(exe, root):
     code, out, err = run(exe, [], b"fn f( {\n")
     expect("standard input that does not parse", code == 2 and not out and "error" in err,
            f"exit {code}: {out}{err}")
+    # A read failure is not an empty source file.
+    if os.name == "posix":
+        with open(os.devnull, "wb") as unreadable:
+            r = subprocess.run([str(exe), "format", "-"], stdin=unreadable,
+                               capture_output=True, timeout=60)
+        expect("standard input read error",
+               r.returncode == 2 and not r.stdout and b"cannot read standard input" in r.stderr,
+               f"exit {r.returncode}: {r.stdout}{r.stderr}")
+
+    # Small writes may only fail when the stdio buffer is flushed. Check
+    # both formatted text and the paths printed by --check.
+    if Path("/dev/full").exists():
+        for args in (["-"], ["--check", "-"], ["--check", g]):
+            with open("/dev/full", "wb") as full:
+                r = subprocess.run([str(exe), "format", *args], input=messy.encode(),
+                                   stdout=full, stderr=subprocess.PIPE, timeout=60)
+            expect(f"standard output write error with {args}",
+                   r.returncode == 2 and b"cannot write standard output" in r.stderr,
+                   f"exit {r.returncode}: {r.stderr}")
+
     code, out, err = run(exe, ["-", f])
     expect("- with a file", code == 2, f"exit {code}: {out}{err}")
     code, out, err = run(exe, ["--nosuch"])
@@ -308,6 +355,26 @@ def check_deep_indent_cap(exe):
         raise RuntimeError("format deep indentation result is not idempotent")
 
 
+def check_deep_block_dump(exe, root):
+    """A deeply nested block's dump is linear in depth. The formatter's
+    self-check dumps its input and output in full, so an uncapped dump would
+    make formatting quadratic in time and memory."""
+    depth = 10000
+    src = root / "deep_blocks.goose"
+    src.write_text("fn main() { " + "{" * depth + "}" * depth + " }\n", encoding="utf-8")
+    code, out, err = tc.run_capture([exe, "check", "--dump", src], timeout=60)
+    if code != 0:
+        raise RuntimeError(f"format deep block dump: exit {code}:\n{err}")
+    # Two lines per block, each indented by no more than 256 columns plus its
+    # brace: linear in depth, not the ~4*depth^2 of an uncapped dump.
+    linear_bound = 2 * depth * (256 + 16) + 4096
+    if len(out) > linear_bound:
+        raise RuntimeError(f"format deep block dump too large: {len(out)} > {linear_bound}")
+    code, out, err = run(exe, [src])
+    if code != 0:
+        raise RuntimeError(f"format deep block dump: formatting failed: exit {code}:\n{err}")
+
+
 def check_format(exe, base):
     """Raises RuntimeError on a failure."""
     check_deep_indent_cap(exe)
@@ -317,6 +384,7 @@ def check_format(exe, base):
     base.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="format-", dir=base) as tmp:
         root = Path(tmp)
+        check_deep_block_dump(exe, root)
         check_cli(exe, root)
         check_docs(exe, root)
 
@@ -331,8 +399,8 @@ def check_format_sweep(exe, dirs):
     out, err = r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
     if r.returncode != 0:
         raise RuntimeError(f"format --verify (exit {r.returncode}):\n{out}{err}")
-    broken = {"test/lsp/broken_decls.goose", "test/lsp/complete.goose", "test/lsp/exemplar.goose",
-              "test/syntax/lexer_tokens.goose"}
+    broken = {"test/lsp/broken_decls.goose", "test/lsp/builtins.goose", "test/lsp/complete.goose",
+              "test/lsp/exemplar.goose", "test/syntax/lexer_tokens.goose"}
     repo = Path(__file__).resolve().parent.parent
     for line in out.splitlines():
         if not line.startswith("skip "):

@@ -8,6 +8,37 @@
 
 namespace goose {
 
+// A `deprecated` function (§7.15). The warning names it, and repeats the
+// declaration's string when it has one: `copy_into is deprecated: use copy_from`.
+inline void WarnDeprecatedFn(TypeCheck &tc, Node *at, SFunction *sf) {
+    if (!sf || !sf->isdeprecated) return;
+    if (at && tc.ast.FetchedOrBuiltinFile(at->line.fileidx)) return;
+    auto msg = cat(sf->name, " is deprecated");
+    if (!sf->deprecatemsg.empty()) Append(msg, ": ", sf->deprecatemsg);
+    tc.Warn(at, msg);
+}
+
+// A direct call, `f(...)` or `a.f(...)`, of one. A call through a function
+// value warns where that value is named (WarnDeprecatedValue), not here:
+// the callee's name is the variable's, not the function's.
+inline void WarnDeprecatedCall(TypeCheck &tc, Call *c, string_view name, SFunction *sf) {
+    if (!sf || !sf->isdeprecated) return;
+    auto direct = false;
+    if (auto id = Is<Ident>(c->callee)) direct = id->name == name;
+    else if (Is<Dot>(c->callee)) direct = true;
+    if (direct) WarnDeprecatedFn(tc, c, sf);
+}
+
+// Naming a deprecated function as a value. A set warns only when every
+// overload is deprecated, so a live overload of the same name stays quiet
+// until a call selects the deprecated one.
+inline void WarnDeprecatedValue(TypeCheck &tc, Node *at, const vector<SFunction *> &fns) {
+    if (fns.empty()) return;
+    for (auto sf : fns)
+        if (!sf->isdeprecated) return;
+    WarnDeprecatedFn(tc, at, fns[0]);
+}
+
 // ------------------------------------------------------------------
 // Calls: builtin members, builtins, UFCS, overload resolution with
 // generic inference (§7.1, §7.7), and case-function tag dispatch (§8.2).
@@ -45,6 +76,11 @@ inline Val TypeCheck::CheckCall(Call *c, TypeExpr *expected) {
     Saved<bool> forward(callforwarding, c == multidestnode);
     DestScope ds(*this, Dest {});
     SlotScope ss(*this, false);
+    // A coroutine's call, restated by an earlier check of it (CheckCoroCall).
+    if (c->lowered) {
+        auto lit = Is<StructLit>(Is<VarDecl>(c->lowered->stmts[0])->inits[0]);
+        return CheckLoweredCall(c, lit->type->struc->st->coro, expected);
+    }
     if (auto d = Is<Dot>(c->callee)) return CheckUfcsCall(c, d, expected);
     if (auto id = Is<Ident>(c->callee)) return CheckNamedCall(c, id, expected);
     Error(c, "this expression cannot be called");
@@ -59,9 +95,11 @@ inline Val TypeCheck::CheckNamedCall(Call *c, Ident *id, TypeExpr *expected) {
     if (auto vd = LookupVar(id->name, id->ns); vd && !vd->isglobal)
         Error(c, cat(id->name, " is a variable, not a function"));
     const FnValBind *fb;
-    if (auto t = LookupTypeParam(id->name, fb))
+    if (auto t = LookupTypeParam(id->name, fb)) {
+        if (t->kind == TY_CONSTARG) Error(c, cat(id->name, " is an integer generic parameter, not a function"));
         Error(c, cat("type parameter ", id->name, " is bound to the type ", TypeStr(t),
                      ", not a function"));
+    }
     if (fb) {
         id->vdef = nullptr;
         return CheckFunValCall(c, *fb, expected);
@@ -78,17 +116,24 @@ inline Val TypeCheck::CheckNamedCall(Call *c, Ident *id, TypeExpr *expected) {
     if (!cands.empty()) {
         Node *nopre = nullptr;
         // A user function set sharing a builtin's name (a `format`
-        // overload, §3.7) takes the calls it matches; the builtin the rest.
-        auto entryreach = reachable;
+        // overload, §3.7) takes the calls it matches; the builtin the rest,
+        // which checks the arguments from where the call began.
+        auto entry = MarkFlow();
         auto nomatch = false;
-        auto v = ResolveCall(c, cands, env, id->name, nullptr, nopre,
-                             entryreach, bd ? &nomatch : nullptr, expected);
+        auto v = ResolveCall(c, cands, env, id->name, nullptr, nopre, entry,
+                             bd ? &nomatch : nullptr, expected);
         if (!nomatch) return v;
+        RewindFlow(entry);
+        // take and replace are for linear values (docs/design/ownership.md):
+        // any other call of a user function of the name is that function's
+        // to judge.
+        if ((bd->kind == B_TAKE || bd->kind == B_REPLACE) &&
+            !(c->args.size() >= 1 && c->args[0]->exprtype && HoldsLinear(c->args[0]->exprtype)))
+            return ResolveCall(c, cands, env, id->name, nullptr, nopre, entry, nullptr, expected);
         // Without a cast, an argument might have matched a function (JudgeCastAt).
         auto fallback = builtinfallback;
         fallback.insert(c->args.begin(), c->args.end());
         Saved<unordered_set<Node *>> fs(builtinfallback, std::move(fallback));
-        reachable = entryreach;
         return CheckBuiltin(c, *bd, c->args, nullptr);
     }
     if (!bd) {
@@ -170,7 +215,7 @@ inline FnValBind TypeCheck::LocalFnValue(const vector<SFunction *> &fns, FnSpec 
 
 inline Val TypeCheck::CheckUfcsCall(Call *c, Dot *d, TypeExpr *expected) {
     if (d->accessorowner) Error(d, "const for field accessor is not callable");
-    auto entryreach = reachable;
+    auto entry = MarkFlow();
     Val ov;
     {
         PathScope ps(*this, d->obj);
@@ -188,7 +233,7 @@ inline Val TypeCheck::CheckUfcsCall(Call *c, Dot *d, TypeExpr *expected) {
     auto bd = LookupBuiltin(d->name);
     if (bd && (bd->flags & BF_MEMBER) && !(bd->flags & BF_PROPERTY) &&
         rt->kind == TY_ARRAY) {
-        CheckWaitingArg(c, d->obj, entryreach);
+        CheckWaitingArg(c, d->obj, &entry);
         if (optional) Error(c, "optional value must be narrowed (if/guard/assert) before use");
         // A member works on the receiver's value, which for a control
         // construct is a copy of the branch taken.
@@ -210,9 +255,11 @@ inline Val TypeCheck::CheckUfcsCall(Call *c, Dot *d, TypeExpr *expected) {
     // call's own (§11.1). A type parameter of the name hides the functions
     // of the name.
     const FnValBind *fb;
-    if (auto t = LookupTypeParam(d->name, fb))
+    if (auto t = LookupTypeParam(d->name, fb)) {
+        if (t->kind == TY_CONSTARG) Error(c, cat(d->name, " is an integer generic parameter, not a function"));
         Error(c, cat("type parameter ", d->name, " is bound to the type ", TypeStr(t),
                      ", not a function"));
+    }
     if (fb)
         Error(c, cat("type parameter ", d->name, " is bound to a function value, which is "
                      "called as ", d->name, "(...), not as a member"));
@@ -223,9 +270,11 @@ inline Val TypeCheck::CheckUfcsCall(Call *c, Dot *d, TypeExpr *expected) {
         cands = ast.LookupMethods(d->name, d->ns, rt);
     }
     if (!cands.empty())
-        return ResolveCall(c, cands, env, d->name, &ov, d->obj, entryreach, nullptr, expected);
-    CheckWaitingArg(c, d->obj, entryreach);
-    // A member builtin taking any receiver (bytes_of) takes it as checked.
+        return ResolveCall(c, cands, env, d->name, &ov, d->obj, entry, nullptr, expected);
+    // A member builtin taking any receiver (bytes_of) takes it as checked;
+    // any other checks it as its first argument, from where the call began.
+    if (bd && !(bd->flags & BF_MEMBER)) RewindFlow(entry);
+    else CheckWaitingArg(c, d->obj, &entry);
     NoArrayJoin(ov);
     if (bd && !(bd->flags & BF_PROPERTY)) {
         RefCopyWarnings(ov);
@@ -312,6 +361,9 @@ inline void TypeCheck::AddParamDefaults(Call *c, MatchInfo &best, vector<Node *>
         argnodes.insert(argnodes.begin() + (int)i, d);
         Val v;
         InParamDefault(c, best, env, i, [&]() {
+            FlowMark pre;
+            auto construct = IsBranchConstruct(d);
+            if (construct) pre = MarkFlow();
             {
                 PathScope ps(*this, d);
                 v = CheckV(argnodes[i], nullptr);
@@ -327,23 +379,31 @@ inline void TypeCheck::AddParamDefaults(Call *c, MatchInfo &best, vector<Node *>
                 Error(d, cat("the default of parameter ", p.name, " cannot be passed as ",
                              TypeStr(pt), ": ",
                              fitfail.empty() ? cat("it is ", TypeStr(v.type)) : fitfail));
-            BindBranchByRef(argnodes[i], v, pt, p.type);
+            BindBranchByRef(argnodes[i], v, pt, p.type, construct ? &pre : nullptr);
         });
         c->args[i - shift] = argnodes[i];
         argvals.insert(argvals.begin() + (int)i, v);
     }
 }
 
-// Phase 1 checks arguments bottom-up for resolution; phase 2 re-checks
-// each against its concrete parameter type (adapting literals etc.).
+// Phase 1 checks the arguments bottom-up for resolution, from `entry`, where
+// the call began (ahead of a receiver, which its caller checked). Phase 2
+// checks each again against its concrete parameter type (adapting literals
+// etc.), from `entry` once more and in the order they are evaluated, and the
+// body is checked after them, as it runs: the flow the call leaves is that
+// of phase 2 and the body, and what phase 1 did to it is gone (FlowMark). A
+// call whose phase 2 waits (Phase2Waits) has only phase 1 to go on.
 inline Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpec *env,
-                                  string_view name, Val *preval, Node *&prenode, bool entryreach,
-                                  bool *nomatch, TypeExpr *expected) {
+                                  string_view name, Val *preval, Node *&prenode,
+                                  const FlowMark &entry, bool *nomatch, TypeExpr *expected) {
+    auto entryreach = entry.flow.reachable;
     vector<Node *> argnodes;
     vector<Val> argvals;
+    ArgMarks premarks;
     argnodes.reserve(c->args.size() + 1);
     argvals.reserve(c->args.size() + 1);
     if (prenode) {
+        if (IsBranchConstruct(prenode)) premarks.push_back({ 0, entry });
         auto v = *preval;
         RefArg(prenode, v);
         argnodes.push_back(prenode);
@@ -352,6 +412,7 @@ inline Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpec *e
     {
         Discovering discovering(*this, c);
         for (auto &a : c->args) {
+            if (IsBranchConstruct(a)) premarks.push_back({ argnodes.size(), MarkFlow() });
             Val v;
             {
                 PathScope ps(*this, a);
@@ -396,7 +457,7 @@ inline Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpec *e
     if (tied.size() > 1) ambiguous(tied);
     if (tied.empty()) {
         // Tag dispatch (§8.2): the match-as-overload-set form.
-        auto v = TryDispatch(c, cands, env, argnodes, argvals, name, entryreach);
+        auto v = TryDispatch(c, cands, env, argnodes, argvals, name, entry, premarks);
         if (v.type) return v;
         if (nomatch) {   // The caller has a builtin of this name to fall back on.
             *nomatch = true;
@@ -410,8 +471,8 @@ inline Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpec *e
             // (CheckExemplars), which only a real binding could resolve.
             for (auto &av : argvals)
                 if (HasOpaque(av.type)) {
-                    for (auto a : argnodes) CheckWaitingArg(c, a, entryreach);
-                    Val v;
+                    TakeArgsAsChecked(c, argnodes, entry);
+                    v = Val {};
                     v.type = OpaqueMember();
                     return v;
                 }
@@ -426,6 +487,13 @@ inline Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpec *e
         }
         if (converting.size() > 1) ambiguous(converting);
         best = converting[0];
+    }
+    // A coroutine, which a call from another coroutine's body runs to its
+    // end: the call is restated as the frame it starts and resumes
+    // (CheckCoroCall), and checked from where it began.
+    if (best.sf->iscoro) {
+        RewindFlow(entry);
+        return CheckCoroCall(c, best.sf, argnodes, expected);
     }
     // Without a cast, the call resolves as it does where it comes to best
     // again: as the one match that ranks best, or as the one that converts
@@ -451,16 +519,37 @@ inline Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpec *e
     RefSliceArgs(argvals, best.paramtypes, c->line);
     {
         FlagScope rs(reachable, entryreach);
-        BindBranchesByRef(argnodes, argvals, best.paramtypes, best.sf, -1, best.nwritten);
+        BindBranchesByRef(argnodes, argvals, best.paramtypes, best.sf, premarks, -1,
+                          best.nwritten);
     }
+    RecheckArgs(c, cands, best, denv, argnodes, -1, {}, entry);
+    // Where phase 2 waits, no argument has met its parameter: a linear
+    // variable passed to one that takes it over is the callee's all the
+    // same before the body runs, a block of this function written at the
+    // call included.
+    if (linearused && phase2waits.count(c)) {
+        for (size_t i = 0; i < best.nwritten && i < argnodes.size(); i++) {
+            if (!HoldsLinear(best.paramtypes[i]) || argvals[i].pointee || !argvals[i].type ||
+                !HoldsLinear(argvals[i].type))
+                continue;
+            auto an = argnodes[i];
+            while (auto u = Is<Unary>(an)) {
+                if (!u->synth) break;
+                an = u->child;
+            }
+            if (auto id = Is<Ident>(an); id && id->vdef && id->vdef->linear)
+                ConsumeVar(id->vdef, an);
+        }
+    }
+    auto argsreach = reachable;
     auto spec = GetOrCreateSpec(best, argvals, c);
+    // What the body did to the linear variables around it, on every path it
+    // returns by, and to what the checker took for empty.
+    LinearAgree(c, "call");
+    if (linearused && (spec->fillslinear || spec->inprogress)) NoteLinearFill(c);
     ApplyCalleeShrinks(c, spec, argvals, name, argnodes);
     ApplyCalleeGrows(c, spec, argvals, name);
-    // Phase 2 starts at the call's entry again: a later argument may have
-    // diverged during discovery, but earlier arguments still execute before
-    // it.
-    auto argsreach = reachable;
-    RecheckArgs(c, cands, best, denv, argnodes, -1, {}, entryreach);
+    if (!phase2waits.count(c)) CallMayPropagate(c, spec, name);
     // A C function's parameters are what they say (§7.10): a read-only
     // reference or slice needs the parameter declared const.
     if (best.sf->isextern) {
@@ -477,7 +566,8 @@ inline Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpec *e
     c->SetArgNodes(argnodes);
     c->spec = spec;
     CheckCalleeRelative(c, spec, argvals);
-    CalleesReturn(c, { spec }, argsreach);
+    CalleesReturn({ spec }, argsreach);
+    WarnDeprecatedCall(*this, c, name, best.sf);
     return CallResult(c, spec, argvals);
 }
 
@@ -486,14 +576,15 @@ inline Val TypeCheck::ResolveCall(Call *c, vector<SFunction *> &cands, FnSpec *e
 // constructing into a fresh parameter slot rather than curdst; a parameter
 // from mi.nwritten on takes its default (AddParamDefaults), checked in the
 // default's frame. `skip` is a dispatch position, whose value the cases
-// take as it is, where `atskip` runs instead. Phase 2 starts where the call
-// does, at `entryreach`, unless it waits (Phase2Waits), checking no argument.
+// take as it is, where `atskip` checks it instead. Phase 2 starts where the
+// call does, at `entry`, unless it waits (Phase2Waits), checking no argument
+// and leaving the flow as phase 1 did.
 inline void TypeCheck::RecheckArgs(Call *c, vector<SFunction *> &cands, MatchInfo &mi,
                                    FnSpec *denv, vector<Node *> &argnodes, int skip,
-                                   const function<void()> &atskip, bool entryreach) {
+                                   const function<void()> &atskip, const FlowMark &entry) {
     auto waits = Phase2Waits(c);
     if (waits) phase2waits.insert(c);
-    else reachable = entryreach;
+    else RewindFlow(entry);
     DestScope ds(*this, Dest {});
     for (size_t i = 0; i < mi.paramtypes.size(); i++) {
         if ((int)i == skip) {
@@ -502,13 +593,13 @@ inline void TypeCheck::RecheckArgs(Call *c, vector<SFunction *> &cands, MatchInf
         }
         UnrefForValueParam(argnodes[i], mi.paramtypes[i]);
         // A `&` at a parameter declared as a reference is redundant
-        // (§4.1) -- unless it picked this overload. RefArg has warned
-        // of one to a value that is not fixed-size; a varint's is the
-        // i64 it decodes to (§3.6).
+        // (§4.1) -- unless it picked this overload or another generic
+        // instantiation may need it. RefArg has warned of one to a value
+        // that is not fixed-size; a varint's is the i64 it decodes to (§3.6).
         auto &p = mi.sf->params[i];
         if (i < mi.nwritten && UserRefOf(argnodes[i]) && cands.size() == 1 && p.type &&
             !HasGenerics(p.type) && p.type->kind == TY_REF &&
-            ClassOf(LoadType(p.type->ref->sub)) == SC_FIXED)
+            ClassOf(LoadType(p.type->ref->sub)) == SC_FIXED && !InGenericCode())
             Warn(argnodes[i], cat("redundant &: ", ExprStr(Is<Unary>(argnodes[i])->child),
                                   " is passed by reference without it (§4.1)"));
         if (!waits) {
@@ -527,28 +618,47 @@ inline void TypeCheck::RecheckArgs(Call *c, vector<SFunction *> &cands, MatchInf
 }
 
 // An argument of c checked while c resolved its overload, which c then takes
-// as checked rather than checking it again in its phase 2: at a dispatch
-// position, as a builtin's receiver, beside an exemplar's opaque value. A
-// call there whose phase 2 waited (Phase2Waits) is checked again in full, as
-// it was first.
-inline void TypeCheck::CheckWaitingArg(Call *c, Node *a, bool entryreach) {
-    if (!phase2waits.count(a)) return;
+// as checked rather than checking it against a parameter in its phase 2: at
+// a dispatch position, as a builtin's receiver, beside an exemplar's opaque
+// value. A call there whose phase 2 waited (Phase2Waits) is checked again in
+// full, as it was first, from where that check began: `pre`, or, for a
+// caller that has rewound the flow to there itself (`rewound`), here, where
+// any other argument is checked again too, for what it does to the flow.
+inline void TypeCheck::CheckWaitingArg(Call *c, Node *a, const FlowMark *pre, bool rewound) {
+    if (!rewound) {
+        if (!phase2waits.count(a)) return;
+        RewindFlow(*pre);
+    }
     Discovering discovering(*this, c);
     Saved<Node *> full(nowait, a);
-    FlagScope rs(reachable, entryreach);
     PathScope ps(*this, a);
     CheckV(a, nullptr);
 }
 
+// The arguments of c are all taken as phase 1 checked them: where one of
+// them is a call that waited, they are checked again in order from `entry`,
+// that call in full, unless c waits itself, whose next check does it.
+inline void TypeCheck::TakeArgsAsChecked(Call *c, vector<Node *> &argnodes,
+                                         const FlowMark &entry) {
+    if (Phase2Waits(c)) {
+        phase2waits.insert(c);
+        return;
+    }
+    if (none_of(argnodes.begin(), argnodes.end(),
+                [&](Node *a) { return phase2waits.count(a) != 0; }))
+        return;
+    RewindFlow(entry);
+    for (auto a : argnodes) CheckWaitingArg(c, a, nullptr, true);
+}
+
 // What a call's callees do once its arguments are checked again: one, or a
-// dispatch's cases, alternatives of one call (TryDispatch). The checkfree
-// rule holds for each, the optionals any may rebind are rebound, and the
-// call returns where any of them may -- one whose record is not read yet,
-// a back edge's in its cycle's first round, may.
-inline void TypeCheck::CalleesReturn(Call *c, const vector<FnSpec *> &specs, bool argsreach) {
+// dispatch's cases, alternatives of one call (TryDispatch). The optionals
+// any may rebind are rebound, and the call returns where any of them may --
+// one whose record is not read yet, a back edge's in its cycle's first
+// round, may.
+inline void TypeCheck::CalleesReturn(const vector<FnSpec *> &specs, bool argsreach) {
     auto mayreturn = false;
     for (auto sp : specs) {
-        CheckfreeCallee(c, sp->sf);
         ApplyCalleeRebinds(sp);
         auto rec = RecordOf(sp);
         mayreturn = mayreturn || !rec || rec->mayreturn;
@@ -565,28 +675,37 @@ inline void TypeCheck::CalleesReturn(Call *c, const vector<FnSpec *> &specs, boo
 // keyed on it; phase 2 checks it so again, in order with the other
 // arguments. `skip` is a dispatch position, whose value the cases take as it
 // is; the arguments from `end` on are defaults, which AddParamDefaults binds
-// as it checks them.
+// as it checks them. `premarks`: where the check of each construct among
+// the arguments began.
 inline void TypeCheck::BindBranchesByRef(vector<Node *> &argnodes, vector<Val> &argvals,
                                          const vector<TypeExpr *> &paramtypes, SFunction *sf,
-                                         int skip, size_t end) {
+                                         const ArgMarks &premarks, int skip, size_t end) {
     for (size_t i = 0; i < paramtypes.size() && i < argvals.size() && i < end; i++)
         if ((int)i != skip)
-            BindBranchByRef(argnodes[i], argvals[i], paramtypes[i], sf->params[i].type);
+            BindBranchByRef(argnodes[i], argvals[i], paramtypes[i], sf->params[i].type,
+                            MarkOf(premarks, i));
 }
 
 // One argument of those, for a parameter of type pt, `declared` as written
 // (null where it is untyped): arrays of different types join as a slice only
 // at a parameter declared a slice. One that does not bind the branches takes
-// the construct's copy, which makes their `&` redundant.
-inline void TypeCheck::BindBranchByRef(Node *&n, Val &v, TypeExpr *pt, TypeExpr *declared) {
+// the construct's copy, which makes their `&` redundant. A construct is
+// checked from `pre`, where its first check began, and leaves the flow alone
+// (Recheck); a [] has none to give.
+inline void TypeCheck::BindBranchByRef(Node *&n, Val &v, TypeExpr *pt, TypeExpr *declared,
+                                       const FlowMark *pre) {
     if (!declared || declared->kind != TY_SLICE) NoArrayJoin(v);
     auto byref = v.storagebranches && pt->kind == TY_REF && pt->ref->lenstorage < 0;
     if (!byref) RefCopyWarnings(v);
     if (!byref && !ViewedWhole(n, v, pt)) return;
-    DestScope ds(*this, Dest {});
-    SlotScope ss(*this, false);
-    FlagScope q(quiet, true);
-    v = CheckValue(n, pt, true);
+    auto check = [&]() {
+        DestScope ds(*this, Dest {});
+        SlotScope ss(*this, false);
+        FlagScope q(quiet, true);
+        v = CheckValue(n, pt, true);
+    };
+    if (pre) Recheck(*pre, check);
+    else check();
 }
 
 // Tries each candidate on the arguments as ResolveCall ranks them: the best
@@ -759,6 +878,10 @@ inline bool TypeCheck::TryMatch(SFunction *sf, Call *c, vector<Val> &argvals, Ma
         return false;
     }
     for (size_t i = 0; i < c->tyargs.size(); i++) {
+        if (sf->generics[i].integer) {
+            why = "integer generic parameters must be inferred from array arguments";
+            return false;
+        }
         auto t = Subst(c->tyargs[i]);
         ValidateType(t, c->line, VT_LOCAL);
         mi.bindings.push_back({ sf->generics[i].name, t });
@@ -828,6 +951,8 @@ inline bool TypeCheck::TryMatch(SFunction *sf, Call *c, vector<Val> &argvals, Ma
                     why = cat("cannot infer a type for argument ", (int64_t)i + 1);
                     return false;
                 }
+                // Only a parameter declared linear takes a linear value over.
+                if (nt->lq) nt = ast.BorrowedOf(nt);
                 mi.paramtypes[i] = nt;
                 mi.tier = std::max(mi.tier, 1);
                 continue;
@@ -838,6 +963,9 @@ inline bool TypeCheck::TryMatch(SFunction *sf, Call *c, vector<Val> &argvals, Ma
                 auto at = st && st->kind == TY_REF ? StorageType(av) : av.type;
                 why = cat("argument ", (int64_t)i + 1, ": cannot pass ", TypeStr(at), " as ",
                           TypeStr(p.type));
+                if (st && st->lq && !at->lq)
+                    Append(why, ": a plain value carries no obligation, which only a function "
+                                "declared to return a linear value, or a trusted fn, begins");
                 string litwhy;
                 auto tofloat = false;
                 if (av.litelems && st && !LitElemsAt(av, st, tofloat, &litwhy) &&
@@ -854,7 +982,18 @@ inline bool TypeCheck::TryMatch(SFunction *sf, Call *c, vector<Val> &argvals, Ma
     vector<string_view> unbound;
     for (auto &g : sf->generics) {
         auto found = false;
-        for (auto &[n, t] : mi.bindings) found |= n == g.name;
+        for (auto &[n, t] : mi.bindings) {
+            if (n != g.name) continue;
+            if (g.integer != (t->kind == TY_CONSTARG)) {
+                why = cat("wrong kind of argument for generic parameter ", g.name);
+                return false;
+            }
+            found = true;
+        }
+        if (!found && g.integer) {
+            why = cat("cannot infer integer generic parameter ", g.name, " from a statically-sized array argument");
+            return false;
+        }
         if (!found) unbound.push_back(g.name);
     }
     // A left-out parameter has the type the arguments give it: its default
@@ -959,19 +1098,27 @@ inline TypeExpr *TypeCheck::UnifyArgRaw(TypeExpr *pt, Val &av,
     if ((av.lvalue || av.storagebranches) && pt->kind == TY_REF && pt->ref->lenstorage < 0 &&
         av.type->kind != TY_REF) {
         Val rv = av;
-        rv.type = ast.RefTo(StorageType(av), pt->line);
+        auto st = StorageType(av);
+        // A reference to a linear value's storage borrows it (BindsRef).
+        if (st->lq && st->kind != TY_SLICE) st = ast.BorrowedOf(st);
+        rv.type = ast.RefTo(st, pt->line);
         rv.lvalue = false;
         return UnifyArgRaw(pt, rv, b, tier);
     }
     auto at = NaturalType(av);
+    // A parameter not declared linear borrows a linear argument, as its plain
+    // type, which is what binds a type variable too.
+    if (at && at->lq && !pt->lq) at = ast.BorrowedOf(at);
     auto hadgen = HasGenerics(pt);
     if (hadgen) {
-        if (!BindTypes(pt, at, b)) {
+        auto extent_mismatch = false;
+        if (!BindTypes(pt, at, b, &extent_mismatch)) {
             // The one shape-changing coercion generics see through:
             // whole-array arguments to slice parameters (§3.10).
             if (pt->kind == TY_SLICE && at->kind == TY_ARRAY)
-                BindTypes(pt->sub, at->arr->sub, b);
+                BindTypes(pt->sub, at->arr->sub, b, &extent_mismatch);
         }
+        if (extent_mismatch) return nullptr;
     }
     auto ct = own();
     if (!ct || HasGenerics(ct)) return nullptr;
@@ -1044,7 +1191,7 @@ inline bool TypeCheck::HasGenerics(TypeExpr *t) {
         case TY_GENERIC: return !t->named->opaque;
         case TY_STRUCT: for (auto a : t->struc->args) if (HasGenerics(a)) return true; return false;
         case TY_ENUM:   for (auto a : t->enu->args) if (HasGenerics(a)) return true; return false;
-        case TY_ARRAY:  return HasGenerics(t->arr->sub);
+        case TY_ARRAY:  return !t->arr->sizeparam.empty() || HasGenerics(t->arr->sub);
         case TY_SLICE:  return HasGenerics(t->sub);
         case TY_REF:    return HasGenerics(t->ref->sub);
         case TY_VARIANT: return HasGenerics(t->var->adt);
@@ -1059,16 +1206,21 @@ inline bool TypeCheck::HasGenerics(TypeExpr *t) {
 // Structural binding of pt's generic leaves against concrete at. Loose:
 // the caller re-validates with FitsAt after substitution.
 inline bool TypeCheck::BindTypes(TypeExpr *pt, TypeExpr *at,
-                                 vector<pair<string_view, TypeExpr *>> &b) {
+                                 vector<pair<string_view, TypeExpr *>> &b, bool *extent_mismatch) {
     switch (pt->kind) {
         case TY_GENERIC: {
             auto name = pt->named->name;
             auto bindto = at;
             if (pt->named->varmode) {
                 if (at->kind != TY_ENUM) return false;
-                if (at->enu->varmode)
+                if (at->enu->varmode) {
                     bindto = ast.EnumOf(at->enu->en, at->enu->args, false, at->line);
+                    if (at->cq) bindto = ast.ConstOf(bindto);
+                    if (at->lq) bindto = ast.LinearOf(bindto);
+                }
             }
+            // `linear T` binds T to the plain type.
+            if (pt->lq && bindto->lq) bindto = ast.BorrowedOf(bindto);
             for (auto &[n, t] : b)
                 if (n == name) return TypeEq(t, bindto);
             b.push_back({ name, bindto });
@@ -1078,26 +1230,43 @@ inline bool TypeCheck::BindTypes(TypeExpr *pt, TypeExpr *at,
             if (at->kind != TY_STRUCT || at->struc->st != pt->struc->st ||
                 at->struc->args.size() != pt->struc->args.size()) return false;
             for (size_t i = 0; i < pt->struc->args.size(); i++)
-                if (!BindTypes(pt->struc->args[i], at->struc->args[i], b)) return false;
+                if (!BindTypes(pt->struc->args[i], at->struc->args[i], b, extent_mismatch)) return false;
             return true;
         case TY_ENUM:
             if (at->kind != TY_ENUM || at->enu->en != pt->enu->en ||
                 at->enu->args.size() != pt->enu->args.size()) return false;
             for (size_t i = 0; i < pt->enu->args.size(); i++)
-                if (!BindTypes(pt->enu->args[i], at->enu->args[i], b)) return false;
+                if (!BindTypes(pt->enu->args[i], at->enu->args[i], b, extent_mismatch)) return false;
             return true;
-        case TY_ARRAY:
+        case TY_ARRAY: {
             if (at->kind != TY_ARRAY || at->arr->akind != pt->arr->akind) return false;
-            return BindTypes(pt->arr->sub, at->arr->sub, b);
+            auto name = pt->arr->sizeparam;
+            if (!name.empty()) {
+                auto mismatch = [&] { if (extent_mismatch) *extent_mismatch = true; return false; };
+                if (!at->arr->sizeparam.empty()) return mismatch();
+                auto size = ArraySize(at->arr);
+                if (size < 0) return mismatch();
+                TypeExpr *bound = nullptr;
+                for (auto &[n, t] : b) if (n == name) { bound = t; break; }
+                if (bound) {
+                    if (bound->kind != TY_CONSTARG || bound->constarg != size) return mismatch();
+                } else {
+                    auto arg = ast.NewType(TY_CONSTARG, pt->line);
+                    arg->constarg = size;
+                    b.push_back({ name, arg });
+                }
+            }
+            return BindTypes(pt->arr->sub, at->arr->sub, b, extent_mismatch);
+        }
         case TY_SLICE:
             if (at->kind != TY_SLICE) return false;
-            return BindTypes(pt->sub, at->sub, b);
+            return BindTypes(pt->sub, at->sub, b, extent_mismatch);
         case TY_REF:
             if (at->kind != TY_REF) return false;
-            return BindTypes(pt->ref->sub, at->ref->sub, b);
+            return BindTypes(pt->ref->sub, at->ref->sub, b, extent_mismatch);
         case TY_VARIANT: {
             if (at->kind != TY_VARIANT || at->var->name != pt->var->name) return false;
-            return BindTypes(pt->var->adt, at->var->adt, b);
+            return BindTypes(pt->var->adt, at->var->adt, b, extent_mismatch);
         }
         default:
             return TypeEq(pt, at);
@@ -1115,7 +1284,9 @@ inline TypeExpr *TypeCheck::SubstOwn(TypeExpr *pt, vector<pair<string_view, Type
 // Returns a Val with null type when no dispatch position exists.
 inline Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpec *env,
                                   vector<Node *> &argnodes, vector<Val> &argvals,
-                                  string_view name, bool entryreach) {
+                                  string_view name, const FlowMark &entry,
+                                  const ArgMarks &premarks) {
+    auto entryreach = entry.flow.reachable;
     auto found = -1;
     vector<MatchInfo> matches;  // Per variant, for the found position.
     TypeExpr *enumtype = nullptr;
@@ -1145,9 +1316,17 @@ inline Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpec *e
     // once, before the tag picks the case, so the cases get every argument
     // written, and none of their defaults (§8.2): only `defaults` tries
     // with them, to say so. A case converting an integer argument to a
-    // float counts only where no other matches (ResolveCall).
+    // float counts only where no other matches (ResolveCall). A case takes
+    // the variant, or a reference to it: an overload taking the whole ADT
+    // at pos is an ordinary candidate, which the variant reaches only by
+    // converting back to the ADT, and a case of it would be handed the
+    // payload where it takes the ADT. It gets the call where dispatch does
+    // not, as the integer-to-float last resort among them (ResolveCall).
+    // Like a match, which needs an arm (CheckMatch), a dispatch needs a
+    // case, so an enum without variants dispatches nowhere.
     auto dispatches = [&](vector<Val> &vals, size_t pos, TypeExpr *et, bool isref,
                           bool defaults, vector<MatchInfo> &vm) {
+        if (et->enu->en->variants.empty()) return false;
         for (auto &var : et->enu->en->variants) {
             auto vt = ast.VariantTypeOf(et, &var, c->line);
             auto saved = vals[pos];
@@ -1160,6 +1339,8 @@ inline Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpec *e
                 mi.env = env;
                 string why;
                 if (!TryMatch(sf, c, vals, mi, why, defaults)) continue;
+                auto pt = mi.paramtypes[pos];
+                if ((pt->kind == TY_REF ? pt->ref->sub : pt)->kind != TY_VARIANT) continue;
                 if (mi.tier == MatchInfo::INTTOFLOAT) {
                     onlyconverting = mi;
                     converting++;
@@ -1203,7 +1384,6 @@ inline Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpec *e
                          "written: a dispatched call passes no case's defaults (§8.2)"));
         return Val {};
     }
-    CheckWaitingArg(c, argnodes[found], entryreach);
     // Without a cast, the call resolves as it does where no overload takes
     // it (ResolveCall) and it dispatches at the same position, each variant
     // to the same case.
@@ -1245,36 +1425,69 @@ inline Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpec *e
                          "&"));
         }
     }
-    // Phase 2 does not check the dispatch argument again: a construct
+    // Phase 2 checks the dispatch argument against no parameter: a construct
     // dispatched by reference binds its branches so here, and the copy a
     // construct dispatched by value would take of a branch is reported here.
-    if (byref && !IsPlainRef(argvals[found].type)) {
-        FlagScope rs(reachable, entryreach);
+    auto bindsbranches = byref && !IsPlainRef(argvals[found].type);
+    auto bind = [&]() {
         DestScope ds(*this, Dest {});
         SlotScope ss(*this, false);
         argvals[found] = CheckValue(argnodes[found], ast.RefTo(enumtype, c->line), true);
+    };
+    if (bindsbranches) {
+        if (auto pre = MarkOf(premarks, (size_t)found)) Recheck(*pre, bind);
+        else bind();
     }
     if (argvals[found].implicitcopy) ImplicitCopyError(argvals[found].implicitcopy);
     RefCopyWarnings(argvals[found]);
     {
         FlagScope rs(reachable, entryreach);
-        BindBranchesByRef(argnodes, argvals, matches[0].paramtypes, matches[0].sf, found);
+        BindBranchesByRef(argnodes, argvals, matches[0].paramtypes, matches[0].sf, premarks,
+                          found);
     }
+    // Phase 2 for the arguments, in order: the dispatch argument as it was
+    // checked first, a call whose phase 2 waited there in full, and the
+    // others against their parameters, the same for every case.
+    RecheckArgs(c, cands, matches[0], nullptr, argnodes, found, [&]() {
+        if (!phase2waits.count(c)) {
+            if (bindsbranches) bind();
+            else CheckWaitingArg(c, argnodes[found], nullptr, true);
+        }
+        // Value cases receive an enum snapshot before later arguments. A
+        // reference case retains the original storage instead.
+        auto byreference = false;
+        for (auto &mi : matches) byreference |= mi.paramtypes[found]->kind == TY_REF;
+        RecordVal(argnodes[found], byreference ? argvals[found] : DecayRef(argvals[found]));
+    }, entry);
+    auto argsreach = reachable;
     // Specialize every arm; return types and the other parameters must
-    // agree across the set.
+    // agree across the set. One case runs, so the cases are alternatives,
+    // like a match's arms (CheckMatch): each is specialized from the flow
+    // the arguments leave, what it finds of the variables outside it
+    // included (§7.5), and the call leaves the join of the flows of the
+    // cases that may return.
     c->dispatcharg = found;
     LoadSliceArgs(argvals, matches[0].paramtypes);
     RefSliceArgs(argvals, matches[0].paramtypes, c->line);
     vector<Val> armvals = argvals;
     FnSpec *first = nullptr;
+    auto argsflow = SaveFlow();
+    FlowState joined;
     for (size_t vi = 0; vi < en->variants.size(); vi++) {
         auto &mi = matches[vi];
         auto vt = ast.VariantTypeOf(enumtype, &en->variants[vi], c->line);
         armvals[found] = argvals[found];
         armvals[found].type = byref ? ast.RefTo(vt, c->line) : vt;
+        if (byref && mi.paramtypes[found]->kind != TY_REF && HoldsPlainRef(vt))
+            armvals[found] = DecayRef(armvals[found]);
+        RestoreFlow(argsflow);
         auto spec = GetOrCreateSpec(mi, armvals, c);
         ApplyCalleeShrinks(c, spec, armvals, name, argnodes);
         ApplyCalleeGrows(c, spec, armvals, name);
+        auto flow = SaveFlow();
+        auto rec = RecordOf(spec);
+        flow.reachable = flow.reachable && (!rec || rec->mayreturn);
+        joined = vi ? JoinFlow(joined, flow) : flow;
         if (first) {
             if (spec->rets.size() != first->rets.size())
                 Error(c, cat("case functions of ", name, " disagree on return counts"));
@@ -1292,15 +1505,20 @@ inline Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpec *e
         }
         c->dispatch.push_back(spec);
     }
+    // As at an ordinary call, the cases' rebinds are judged where the
+    // arguments leave the flow, and CalleesReturn says whether the call
+    // returns.
+    RestoreFlow(joined);
+    reachable = argsreach;
     // A case taking a non-fixed-size variant by value gets a copy of the
     // argument, taken before the tag is read and held to the end of the call
     // on a data stack (EmitDispatch), so also across the other cases. Where
     // one of them is a call into the caller's cycle, that copy is a non-fixed
     // temporary argument of the call (§7.8 (a)).
-    if (auto cur = frames.back().spec; cur && cur->incycle) {
+    if (auto curspec = frames.back().spec; curspec && curspec->incycle) {
         FnSpec *into = nullptr;
         for (auto spec : c->dispatch)
-            if (spec->incycle && CycleHead(spec) == CycleHead(cur)) into = spec;
+            if (spec->incycle && CycleHead(spec) == CycleHead(curspec)) into = spec;
         for (size_t vi = 0; into && vi < en->variants.size(); vi++) {
             auto vt = ast.VariantTypeOf(enumtype, &en->variants[vi], c->line);
             if (matches[vi].paramtypes[found]->kind == TY_REF || !NeedsCycleStack(vt)) continue;
@@ -1311,19 +1529,9 @@ inline Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpec *e
                          TypeStr(vt), "&"));
         }
     }
-    // Phase 2 for the non-dispatch args (before CallResult, so nested
-    // calls cannot clobber lastcallrets); the dispatch arg keeps its type.
-    auto argsreach = reachable;
-    RecheckArgs(c, cands, matches[0], nullptr, argnodes, found, [&]() {
-        // Value cases receive an enum snapshot before later arguments.
-        // A reference case retains the original storage instead.
-        auto byreference = false;
-        for (auto sp : c->dispatch) byreference |= sp->argtypes[found]->kind == TY_REF;
-        RecordVal(argnodes[found], byreference ? argvals[found] : DecayRef(argvals[found]));
-    }, entryreach);
     // Like an ordinary call's, the cases' rebinds follow the argument checks.
     for (auto spec : c->dispatch) CheckCalleeRelative(c, spec, argvals);
-    CalleesReturn(c, c->dispatch, argsreach);
+    CalleesReturn(c->dispatch, argsreach);
     // The cases are alternatives of one call, like a match's arms: the result
     // is only as long-lived, exact and writable as every case's result. A case
     // checked without recording a root for a result only returns null there or
@@ -1342,18 +1550,35 @@ inline Val TypeCheck::TryDispatch(Call *c, vector<SFunction *> &cands, FnSpec *e
         }
     }
     lastcallrets = results;
+    for (auto &mi : matches) WarnDeprecatedCall(*this, c, name, mi.sf);
     return results.empty() ? VoidVal() : results[0];
 }
 
 // A slice parameter takes a copy of the slice a reference argument points at
 // (§4.1), so the argument's provenance is that slice's (SlotView), however the
-// reference names the variable holding it.
+// reference names the variable holding it. A reference to a grow-shrink array
+// decays to a slice of elements a shrink can free, so it is no read-back of
+// the slot the reference was loaded from -- that load passed the store rule
+// itself -- and the view it gives faces the rule like an explicit `a[..]`
+// does (§5.2).
 inline void TypeCheck::LoadSliceArgs(vector<Val> &argvals, const vector<TypeExpr *> &ptypes) {
     for (size_t i = 0; i < argvals.size() && i < ptypes.size(); i++) {
         auto &av = argvals[i];
-        if (ptypes[i]->kind == TY_SLICE && IsPlainRef(av.type) &&
-            av.type->ref->sub->kind == TY_SLICE)
+        if (!IsPlainRef(av.type)) continue;
+        if (ptypes[i]->kind == TY_SLICE && av.type->ref->sub->kind == TY_SLICE) {
             av.SetProv(SlotView(av, av.type->ref->sub));
+        } else if (ptypes[i]->kind == TY_SLICE &&
+                   av.type->ref->sub->kind == TY_ARRAY &&
+                   av.type->ref->sub->arr->akind == A_GROWSHRINK) {
+            auto sub = av.type->ref->sub;
+            for (auto &a : av.alts) a.slotread = a.classread = false;
+            av.freshview = false;
+            av.reached = sub->arr->sub;
+        } else if (!IsRefOrSlice(ptypes[i]) && HoldsPlainRef(ptypes[i])) {
+            auto copies = std::move(av.refcopies);
+            av = DecayRef(av);
+            av.refcopies = std::move(copies);
+        }
     }
 }
 
@@ -1415,6 +1640,56 @@ inline bool TypeCheck::HasView(Val &av, TypeExpr *pt, int reach, SFunction *sf) 
         av.held.byteview = r->contentbyteview ||
                            (r->heldholder && r->heldholder->contentbyteview);
         av.hasheld = true;
+    }
+    return true;
+}
+
+// Whether a back edge passing `args` keeps to what the body of `spec`, which
+// is being checked, takes its parameters' classes for, as the entry call gave
+// them: what points at static data still does, parameters of one class still
+// point into one storage and one in a field of another's root struct into
+// that field, what the body may write is writable, and no argument is a byte
+// view or leads into a grow-shrink array the body does not know of. One the
+// entry call passed nowhere, a null say, may point at places the body can
+// name in every activation (FnRecord::given). An argument that points
+// nowhere keeps to all of it: a null, or a result of the cycle's that a later
+// round knows.
+inline bool TypeCheck::KeepsClasses(FnSpec *spec, vector<RootArg> &args,
+                                    const vector<Val> &argvals) {
+    auto &key = spec->roots;
+    // A global, or storage behind a parameter that the call passes on.
+    auto lasting = [&](const RootAlt &a) {
+        auto r = a.root;
+        while (r && r->componentowner) r = r->componentowner;
+        if (!r || r->isglobal) return true;
+        auto passed = false;
+        for (size_t i = 0; i < spec->params.size(); i++) {
+            if (ParamClass(spec, i) != r) continue;
+            if (!argvals[i].Exact() || argvals[i].Root() != r) return false;
+            passed = true;
+        }
+        return passed;
+    };
+    for (size_t i = 0; i < args.size(); i++) {
+        auto &k = key[i];
+        auto &a = args[i];
+        if (a.unknown) continue;
+        auto isrs = IsRefOrSlice(spec->argtypes[i]);
+        if ((isrs && k.writable && !a.writable) || (k.reusable && a.reusable != k.reusable) ||
+            (a.byteview && !k.byteview))
+            return false;
+        if (a.growshrink && (!k.growshrink || (k.slotread && !a.slotread) ||
+                             (!k.gsvia && (a.gsvia || !TypeArgsEq(k.gselems, a.gselems)))))
+            return false;
+        if (k.unknown) {
+            if (!isrs || !argvals[i].AsRoots().All(lasting)) return false;
+            continue;
+        }
+        if (!k.cls && a.cls) return false;
+        if (k.ownerparam >= 0 && (a.ownerparam != k.ownerparam || a.ownerfield != k.ownerfield))
+            return false;
+        for (size_t j = 0; k.cls && j < i; j++)
+            if (key[j].cls == k.cls && !args[j].unknown && args[j].cls != a.cls) return false;
     }
     return true;
 }
@@ -1527,7 +1802,10 @@ inline FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argvals, N
             else ra.gselems = r->gselems;
             ra.gsvia = ra.gselems.empty();
         }
-        ra.slotread = (gsroot || gspointee) && ar.AllSlotRead();
+        // A callee may return a subview of a slice argument. Keep its
+        // slot-read proof even when the root is not known to reach a
+        // grow-shrink array, so the returned slice keeps it at the call.
+        ra.slotread = (gsroot || gspointee || pt->kind == TY_SLICE) && ar.AllSlotRead();
         // A reference to a slice names the slot holding it: the class is a
         // byte view where a slice variable it names holds one.
         ra.byteview = argvals[i].byteview ||
@@ -1546,8 +1824,11 @@ inline FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argvals, N
         if (!r || !r->componentowner || !roots[i].exact) continue;
         for (size_t j = 0; j < roots.size(); j++) {
             auto pt = mi.paramtypes[j];
+            // A holder's class owns the fields of every root struct its
+            // references lead to, whichever types those are.
             if (!roots[j].exact || argroots[j] != r->componentowner ||
-                pt->kind != TY_REF || ClassOf(pt->ref->sub) != SC_ROOT) continue;
+                pt->kind != TY_REF || !TypeEq(ast.PlainOf(pt->ref->sub), r->componentbase))
+                continue;
             roots[i].ownerparam = (int)j;
             roots[i].ownerfield = r->componentfield;
             break;
@@ -1666,10 +1947,12 @@ inline FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argvals, N
                                 (!owner || (!external && r->ownerspec && within(r->ownerspec, owner)));
         }
     }
-    for (auto spec : sf->specs) {
+    for (auto spec : SpecsOf(sf)) {
         // A reuse would merge an exemplar's call into what the real calls
         // agreed on (CheckExemplars).
         if (spec->id < exemplarbase) continue;
+        // A frame's layout check was made before the frame had its fields.
+        if (spec->layoutcheck) continue;
         if (spec->lexparent != mi.env) continue;
         if (!spec->inprogress && spec->narrowedenv != narrowedenv) continue;
         // A cycle's member due for its next round is checked again below
@@ -1707,12 +1990,14 @@ inline FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argvals, N
                 onearrayok = onearrayok && has;
             }
         if (!onearrayok) continue;
+        // Nor may it break what the body takes its classes for.
+        if (spec->inprogress && !rootsok && !KeepsClasses(spec, roots, argvals)) continue;
         auto depthsok = rootsok;
         for (size_t i = 0; depthsok && i < roots.size(); i++)
             depthsok = spec->roots[i].depthkey == roots[i].depthkey &&
                        spec->views[i].depthkey == views[i].depthkey;
-        // A back edge must reuse the in-progress spec whatever the roots
-        // (§7.8): inside a cycle, references rooted at cycle locals may
+        // A back edge reuses the in-progress spec whatever else its roots
+        // are (§7.8): inside a cycle, references rooted at cycle locals may
         // not be stored or returned, so their identity is irrelevant, and
         // the pool parameters that may be stored are checked below to be
         // the same ones the entry call passed.
@@ -1752,6 +2037,16 @@ inline FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argvals, N
                     Error(callnode, cat("recursive call requires optional ", v->name,
                                         " to remain narrowed (§3.8)"));
             ValidateCycle(spec, callnode);
+            auto &given = spec->record.given;
+            for (size_t i = 0; i < roots.size(); i++) {
+                if (!spec->roots[i].unknown || roots[i].unknown) continue;
+                given.resize(roots.size());
+                for (auto a : argvals[i].alts) {
+                    a.from = nullptr;
+                    a.slotread = a.classread = false;
+                    given[i].Add(a);
+                }
+            }
             ValidatePoolArgs(spec, argvals, callnode);
             ValidateThreadArgs(spec, argvals, callnode);
         } else if (CycleHead(spec)->inprogress) {
@@ -1779,7 +2074,7 @@ inline FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argvals, N
     // The specializations in progress are the ones this call path is
     // checking, each nested in the one before.
     auto nested = 0;
-    for (auto s : sf->specs) nested += s->inprogress;
+    for (auto s : SpecsOf(sf)) nested += s->inprogress;
     if (nested >= MAXNESTEDSPECS) {
         string inst;
         DumpInstance(inst, sf, mi.paramtypes, mi.litparams, mi.bindings, mi.fnvals);
@@ -1800,7 +2095,7 @@ inline FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argvals, N
     // An error in what the call's literal arguments rely on is the call
     // site's: it leaves no specialization behind for a later call to reuse.
     NoteLitArgs(spec, argvals, callnode);
-    sf->specs.push_back(spec);
+    SpecsOf(sf).push_back(spec);
     CheckSpecBody(spec, &argvals, callnode->line, Is<Call>(callnode));
     NoteCalleeEnvReads(spec);
     return spec;
@@ -1836,8 +2131,8 @@ inline vector<VarDef *> TypeCheck::NarrowedOptionals(const MatchInfo &mi) {
 }
 
 inline EnvRead TypeCheck::EnvReadOf(VarDef *vd) {
-    return { vd, vd->assigned, vd->maybeassigned, vd->refrootknown, vd->ref, vd->contents,
-             vd->contentbyteview, vd->slotref };
+    return { vd, vd->assigned, vd->maybeassigned, vd->lin, vd->refrootknown, vd->ref,
+             vd->contents, vd->contentbyteview, vd->slotref };
 }
 
 // A body names vd outside its activation: a nested function one of its
@@ -1873,7 +2168,7 @@ inline void TypeCheck::NoteCalleeEnvReads(FnSpec *callee) {
 // (StoreIntoSlot), and for a `let`, which is assigned only where it cannot
 // be already (§4.4), maybe assigned or not as it was.
 inline bool TypeCheck::EnvIs(const VarDef *vd, const EnvRead &r) {
-    return vd->assigned == r.assigned &&
+    return vd->assigned == r.assigned && (!vd->linear || vd->lin == r.lin) &&
            (vd->isvar || vd->maybeassigned == r.maybeassigned) &&
            vd->refrootknown == r.refrootknown &&
            vd->ref == r.ref && vd->contents == r.contents &&
@@ -1910,6 +2205,8 @@ inline void TypeCheck::ReplayEnvExits(FnSpec *spec) {
         // whether it may be assigned (EnvIs), and stays so where it was.
         v->assigned = x.assigned;
         v->maybeassigned = v->maybeassigned || x.maybeassigned;
+        // What it holds of a linear value is flow as well.
+        if (v->linear) v->lin = x.lin;
         if (EnvIs(v, x)) continue;
         v->refrootknown = x.refrootknown;
         v->ref = x.ref;
@@ -1940,12 +2237,24 @@ inline void TypeCheck::NoteExit(int tf, const OuterExit *added) {
         e->assigned[i] = (!e->reached || e->assigned[i]) && isassigned(e->vars[i]);
         e->maybeassigned[i] = (e->reached && e->maybeassigned[i]) || maybe(e->vars[i]);
     }
+    // What the exit leaves of the linear variables outside the body: as they
+    // are here, or as the reused callee's check found them when it took it.
+    auto linearat = [&](VarDef *v) {
+        if (added)
+            for (auto &[w, f] : added->lin) if (w == v) return f;
+        return v->lin;
+    };
+    for (size_t i = 0; i < e->linearvars.size(); i++) {
+        auto here = linearat(e->linearvars[i]);
+        e->lin[i] = e->reached ? JoinLinear(e->lin[i], here) : here;
+    }
     e->reached = true;
     auto target = frames[tf].spec;
     for (auto k = tf + 1; k < (int)frames.size(); k++) {
         auto mine = frames[k].exits;
         if (!mine) continue;
         OuterExit x { target };
+        for (auto v : e->linearvars) x.lin.push_back({ v, linearat(v) });
         for (auto v : e->vars) {
             auto at = find(mine->vars.begin(), mine->vars.end(), v);
             if (at == mine->vars.end()) continue;
@@ -1961,6 +2270,15 @@ inline void TypeCheck::NoteExit(int tf, const OuterExit *added) {
             // any of them may have.
             std::erase_if(o.assigned, [&](VarDef *v) { return !x.assigned.count(v); });
             o.maybeassigned.insert(x.maybeassigned.begin(), x.maybeassigned.end());
+            for (auto &[v, f] : x.lin) {
+                auto seen = false;
+                for (auto &[w, g] : o.lin)
+                    if (w == v) {
+                        g = JoinLinear(g, f);
+                        seen = true;
+                    }
+                if (!seen) o.lin.push_back({ v, f });
+            }
             known = true;
         }
         if (!known) outer.push_back(std::move(x));
@@ -2006,7 +2324,7 @@ inline void TypeCheck::ApplyCalleeRebinds(FnSpec *spec) {
     if (!rec) return;
     auto caller = CurRealFrame().spec;
     for (auto v : rec->reboundoptionals) {
-        v->narrowed = nullptr;
+        KillNarrow(v);
         if (caller && v->ownerspec != caller) caller->record.reboundoptionals.insert(v);
     }
 }
@@ -2402,6 +2720,17 @@ inline VarDef *TypeCheck::UltimateRoot(VarDef *v) {
     return v;
 }
 
+// Whether two roots stand for one variable, or for one field of one root
+// struct.
+inline bool TypeCheck::SameStorage(VarDef *a, VarDef *b) {
+    a = UltimateRoot(a);
+    b = UltimateRoot(b);
+    if (a == b) return true;
+    return a && b && a->componentbase && b->componentbase &&
+           a->componentfield == b->componentfield && TypeEq(a->componentbase, b->componentbase) &&
+           SameStorage(a->componentowner, b->componentowner);
+}
+
 // References in a pool class (VarDef::poolclass) may be stored inside a
 // recursive cycle, which is sound only while every activation's pool
 // parameters name the pools the entry call passed: the reused spec's
@@ -2409,17 +2738,18 @@ inline VarDef *TypeCheck::UltimateRoot(VarDef *v) {
 // pool, or swaps two, is rejected here.
 inline void TypeCheck::ValidatePoolArgs(FnSpec *spec, vector<Val> &argvals, Node *callnode) {
     for (size_t i = 0; i < spec->params.size() && i < argvals.size(); i++) {
-        auto pr = spec->params[i]->ref.Root();
-        if (!pr || argvals[i].None()) continue;   // Nowhere yet: the next round knows.
+        auto pr = ParamClass(spec, i);
+        auto av = ClassArgRoots(spec->argtypes[i], argvals[i]);
+        if (!pr || av.None()) continue;   // Nowhere yet: the next round knows.
         // A named pool is part of the specialization key everywhere else,
         // but a back edge reuses the in-progress spec whatever its roots.
         if (pr->classpool &&
-            (!argvals[i].Exact() || PoolOf(argvals[i].Root()) != pr->classpool))
+            (!av.Exact() || PoolOf(av.Root()) != pr->classpool))
             Error(callnode, cat("recursive call passes ", spec->params[i]->name,
                                 " rooted outside ", pr->classpool->name,
                                 ", which the cycle's entry call rooted there (§3.9)"));
         if (!pr->poolclass) continue;
-        if (!argvals[i].Exact() || UltimateRoot(pr) != UltimateRoot(argvals[i].Root()))
+        if (!av.Exact() || !SameStorage(pr, av.Root()))
             Error(callnode, cat("recursive call passes ", spec->params[i]->name,
                                 " rooted differently from the cycle's entry call; this "
                                 "parameter must keep the same storage throughout the cycle (§7.8)"));
@@ -2437,7 +2767,7 @@ inline void TypeCheck::ValidatePoolArgs(FnSpec *spec, vector<Val> &argvals, Node
 // this call gives it.
 inline void TypeCheck::ValidateThreadArgs(FnSpec *spec, vector<Val> &argvals, Node *callnode) {
     for (size_t i = 0; i < spec->params.size() && i < argvals.size(); i++) {
-        auto pr = spec->params[i]->ref.Root();
+        auto pr = ParamClass(spec, i);
         auto it = pr ? threadedclasses.find(pr) : threadedclasses.end();
         if (it == threadedclasses.end() || it->second.broken) continue;
         // A holder's class is what its references point at.
@@ -2616,24 +2946,6 @@ inline void TypeCheck::AddNeed(FnSpec *s, FnSpec *t) {
         NeedOnPath(s, t, e.first, (int)e.second.size(), [&](int i) { return e.second[i]; });
 }
 
-// checkfree (§7.14): what runs while a checkfree function does is its own
-// text, inlined or not, and what it calls, which must be checkfree in turn.
-// The text is the innermost frame's: a block's is the function it was
-// written in. A C function has no bounds checks of Goose's to run.
-inline SFunction *TypeCheck::TextFn() {
-    for (auto i = frames.size(); i-- > 0;)
-        if (frames[i].sf) return frames[i].sf;
-    return nullptr;
-}
-
-inline void TypeCheck::CheckfreeCallee(Node *at, SFunction *callee) {
-    auto t = TextFn();
-    if (!t || !t->checkfree || !callee || callee->checkfree || callee->isextern) return;
-    Error(at, cat("checkfree fn ", t->qname, " calls ", callee->qname, ", which is not "
-                  "checkfree: the bounds checks left in it would run inside ", t->qname,
-                  " (§7.14)"));
-}
-
 // A fixed-size value C takes by value (§7.10): a scalar, bool, or a flat
 // fixed struct or array (packed, no references).
 inline bool TypeCheck::ExternValueOk(TypeExpr *t, string &why) {
@@ -2730,7 +3042,9 @@ inline void TypeCheck::CheckExternSpec(FnSpec *spec) {
         auto pt = spec->argtypes[i];
         ValidateType(pt, sf->line, VT_PARAM);
         string why;
-        if (!ExternParamOk(pt, why) || !DylibValueOk(sf, pt, why))
+        // A linear value crosses as its bits: the obligation is C's from there.
+        auto shape = ast.BorrowedOf(pt);
+        if (!ExternParamOk(shape, why) || !DylibValueOk(sf, shape, why))
             Error(sf->line, cat("extern fn ", sf->name, ": parameter ", p.name, " of type ",
                                 TypeStr(pt), " cannot cross to C: ", why));
         auto vd = ast.NewVarDef();
@@ -2748,7 +3062,8 @@ inline void TypeCheck::CheckExternSpec(FnSpec *spec) {
         auto t = Subst(rt);
         ValidateType(t, sf->line, VT_LOCAL);
         string why;
-        if (!ExternValueOk(t, why) || !DylibValueOk(sf, t, why))
+        auto shape = ast.BorrowedOf(t);
+        if (!ExternValueOk(shape, why) || !DylibValueOk(sf, shape, why))
             Error(sf->line, cat("extern fn ", sf->name, " cannot return ", TypeStr(t), ": ",
                                 why));
         spec->rets.push_back(t);
@@ -2780,9 +3095,17 @@ inline void TypeCheck::CheckExport(SFunction *sf) {
     // The symbol is emitted as written, so a C host can ask for a name; a
     // keyword is refused here rather than left to a C compiler's error.
     if (IsCKeyword(sf->cname)) fail("C symbol cannot be a C keyword");
-    for (auto other : ast.functions)
+    for (auto other : ast.functions) {
         if (other != sf && other->isexport && other->cname == sf->cname)
             fail(cat("C symbol ", sf->cname, " is exported more than once"));
+        // The wrapper runs the export on the stacks of whatever Goose code is
+        // running, whose tops that code may still hold in locals; only a C
+        // host may call it, between its calls into Goose (§7.11).
+        if (other->isextern && other->dylib.empty() && other->cname == sf->cname)
+            Error(other->line, cat("extern fn ", other->name, " is the C symbol of export fn ",
+                                   sf->name, ": call ", sf->name,
+                                   " directly; only a C host may call an export (§7.11)"));
+    }
     for (auto &p : sf->params) {
         if (!p.type) fail(cat("parameter ", p.name, " needs a type"));
         if (p.defaultval) fail(cat("parameter ", p.name, " cannot have a default"));
@@ -2872,6 +3195,12 @@ inline int TypeCheck::EnvReach(const MatchInfo &mi) {
 inline void TypeCheck::CheckSpecBody(FnSpec *spec, vector<Val> *argvals, Line callline,
                                      Call *call) {
     ast.CheckCancel();
+    // A coroutine's body is checked as its resume function's; nothing else
+    // of a call (a case of a dispatch, a function value) reaches it.
+    if (spec->sf->iscoro)
+        Error(callline, cat(spec->sf->name, " is a coro fn, which is called by name from "
+                            "another coro fn's body, or started with the literal ",
+                            spec->sf->name, " { ... } (coroutines.md 4.2)"));
     struct RoundScope {
         TypeCheck &tc;
         RoundScope(TypeCheck &t) : tc(t) { tc.cyclerounds.push_back({ tc.CurDepth(), false }); }
@@ -2893,6 +3222,7 @@ inline void TypeCheck::CheckSpecBody(FnSpec *spec, vector<Val> *argvals, Line ca
                     (int)spec->sf->name.size(), spec->sf->name.data(), (int)members.size());
         for (auto m : members) {
             m->prev = make_unique<FnRecord>(std::exchange(m->record, FnRecord {}));
+            m->record.given = m->prev->given;   // Only grows, so that it settles.
             m->stale = m != spec;
         }
         cyclerounds.back().changed = false;
@@ -2933,6 +3263,9 @@ inline bool TypeCheck::SameRecord(const FnRecord &a, const FnRecord &b, const Fn
                        sameroots(p.destination, q.destination);
             }))
             return why("relative destinations");
+    if (a.given.size() != b.given.size() ||
+        !std::equal(a.given.begin(), a.given.end(), b.given.begin(), sameroots))
+        return why("arguments for null parameters");
     if (a.mayreturn != b.mayreturn) return why("normal completion");
     if (a.retroots.size() != b.retroots.size()) return why("returns");
     for (size_t i = 0; i < a.retroots.size(); i++) {
@@ -3029,9 +3362,16 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
         exits.vars.push_back(vars[i]);
         exits.maybeonentry.push_back(vars[i]->maybeassigned);
     });
+    if (linearused)
+        EachNamedVar(lexframe, spec, [&](int i) {
+            if (vars[i]->linear) exits.linearvars.push_back(vars[i]);
+        });
+    exits.lin.resize(exits.linearvars.size());
     exits.assigned.resize(exits.vars.size());
     exits.maybeassigned.resize(exits.vars.size());
-    for (auto g : ast.globals) for (auto v : g->defs) outernarrowed.push_back({ v, v->narrowed });
+    vector<pair<VarDef *, TypeExpr *>> outerglobals;
+    for (auto v : narrowedglobals)
+        if (v->narrowed) outerglobals.push_back({ v, v->narrowed });
     Frame f;
     f.sf = sf;
     f.spec = spec;
@@ -3076,6 +3416,7 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
     classroots.resize(nclasses + 1, nullptr);
     // Classes whose members are all references or slices rooted exactly.
     vector<bool> exactrefs(classroots.size(), true);
+    vector<size_t> holders;   // The holder parameters with contents to record.
     for (size_t i = 0; i < sf->params.size(); i++) {
         auto &p = sf->params[i];
         auto pt = spec->argtypes[i];
@@ -3084,11 +3425,17 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
                          i < oldparams.size() ? oldparams[i] : nullptr);
         vd->isparam = true;
         vd->assigned = vd->maybeassigned = true;
+        TrackLinear(vd);
         for (auto li : spec->litparams) if (li == (int)i) vd->unsized = true;
         if (IsRefOrSlice(pt)) {
             auto &ra = spec->roots[i];
             if (ra.unknown) {
-                vd->ref.SetUnknown();   // Nowhere yet: no rule reads it.
+                // Nowhere yet: no rule reads it. Or only where the cycle's
+                // back edges point it, as the round before found.
+                if (spec->prev && i < spec->prev->given.size() && !spec->prev->given[i].None())
+                    vd->ref.TakeAlts(spec->prev->given[i]);
+                else
+                    vd->ref.SetUnknown();
             } else if (ra.cls == 0) {
                 vd->ref.Set(nullptr, true);  // Static data.
             } else {
@@ -3097,6 +3444,7 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
                     rv->name = p.name;
                     rv->depth = ra.depth;
                     rv->classfrom = argvals ? (*argvals)[i].Root() : nullptr;
+                    if (pt->kind == TY_REF) rv->classpointee = pt->ref->sub;
                     rv->poolclass = true;
                     rv->classpool = ra.pool;
                     rv->growshrink = ra.growshrink;
@@ -3167,16 +3515,7 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
             // were copied into, is bounded by it (RootCandidates).
             vd->ref.Set(cr, ra.heldexact);
             vd->refrootknown = true;
-            // Its contents are whatever the call site's value pointed at:
-            // bounded by the class root, as an event of its own.
-            Roots held;
-            held.Set(cr, ra.heldexact, nullptr, ra.slotread);
-            auto stored = vd->storedinto;
-            auto first = storeevents.size();
-            RecordStore(vd, held, ra.byteview, nullptr);
-            vd->storedinto = stored;
-            if (!ra.heldexact)
-                for (auto k = first; k < storeevents.size(); k++) storeevents[k].incoming = true;
+            holders.push_back(i);
         }
         spec->params.push_back(vd);
     }
@@ -3190,6 +3529,22 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
         classroots[ra.cls] = component;
         for (auto p : spec->params)
             for (auto &a : p->ref.alts) if (a.root == old) a.root = component;
+    }
+    // A holder's contents are whatever the call site's value pointed at:
+    // bounded by its class root, as an event of its own. They are recorded
+    // once the classes are final: the loop above replaces the class of a
+    // view into an owner parameter's field by that field's component.
+    for (auto i : holders) {
+        auto vd = spec->params[i];
+        auto &ra = spec->roots[i];
+        Roots held;
+        held.Set(vd->ref.Root(), ra.heldexact, nullptr, ra.slotread);
+        auto stored = vd->storedinto;
+        auto first = storeevents.size();
+        RecordStore(vd, held, ra.byteview, nullptr);
+        vd->storedinto = stored;
+        if (!ra.heldexact)
+            for (auto k = first; k < storeevents.size(); k++) storeevents[k].incoming = true;
     }
     // A view's contents are a variable of the body, outside its loops.
     // Loads and stores through any alias see this binding or holder record;
@@ -3287,6 +3642,7 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
                 it->second.bounded = true;
         }
     }
+    if (sf->coro) BeginCoroSpec(spec, callline);
     if (sf->has_rets && !spec->retsknown) {
         for (auto rt : sf->rets) {
             auto ct = Subst(rt);
@@ -3309,7 +3665,10 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
     // an argument yielded) is what the next round reads, and the function
     // values written in it keep their identity, which specialization keys
     // carry (FnValBind).
-    if (!spec->body) spec->body = (Block *)sf->body->Clone(ast);
+    if (!spec->body) {
+        spec->body = (Block *)sf->body->Clone(ast);
+        if (sf->coro) CoroPrologue(spec);
+    }
     // A body the parser lost a statement of, or that holds an incomplete
     // `.` (SFunction::broken), is checked up to there, which ends it as
     // every path returning would (Abandoned, CheckStmts, IncompleteDot):
@@ -3360,6 +3719,11 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
                         } else {
                             vector<Val> vals = { tv };
                             RecordReturn(spec, vals, tail);
+                            // The tail is the body's return: its exit.
+                            RequireLinearConsumed(frames[fi].varbase, tail,
+                                                  "the end of the function",
+                                                  sf->trusted ? spec : nullptr);
+                            RunLinearClaims(frames[fi].scopebase);
                             NoteExit(fi);
                             reachable = false;
                         }
@@ -3389,11 +3753,16 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
             rr.set = true;
         }
     } else if (reachable) {
+        RequireLinearConsumed(frames[fi].varbase, nullptr, "the end of the function",
+                              sf->trusted ? spec : nullptr);
+        RunLinearClaims(frames[fi].scopebase);
         NoteExit(fi);
         if (spec->retsknown && !spec->rets.empty())
             Error(sf->body, cat("function ", sf->name,
                                 " can fall off the end without returning value(s)"));
     }
+    // A coroutine that never yields a value: a resume says whether it yielded.
+    if (sf->coro && spec->rets.empty()) spec->rets = { ast.booltype };
     spec->retsknown = true;   // Where no return settled them: none, void.
     if (!abandoned) {
         NamedResultCopyWarning(spec);
@@ -3402,6 +3771,8 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
     PopScope();
     frames.pop_back();
     for (auto [v, n] : outernarrowed) v->narrowed = n;
+    for (auto v : narrowedglobals) v->narrowed = nullptr;
+    for (auto [v, n] : outerglobals) v->narrowed = n;
     // Where the body's text ends no path may reach, as after an if whose
     // branches both return, a variable holds every fact and may be assigned
     // on no path; one the body found assigned is still as it was.
@@ -3413,6 +3784,8 @@ inline void TypeCheck::CheckSpecBodyOnce(FnSpec *spec, vector<Val> *argvals, Lin
             exits.vars[i]->assigned = exits.assigned[i];
             exits.vars[i]->maybeassigned = exits.maybeassigned[i];
         }
+        for (size_t i = 0; i < exits.linearvars.size(); i++)
+            exits.linearvars[i]->lin = exits.lin[i];
     }
     spec->record.mayreturn = exits.reached;
     reachable = savereach;
@@ -3536,10 +3909,7 @@ inline Val TypeCheck::RetAltVal(FnSpec *spec, const RootAlt &alt, vector<Val> &a
                                 TypeExpr *t, Node *at) {
     Val m;
     m.type = t;
-    // Static data, where every return giving it gave static data: no back
-    // edge's, which may pass a parameter the key gave static data anything
-    // else (CallResult).
-    m.Set(alt.root, alt.exact && (alt.root || !spec->inprogress), alt.from, alt.slotread);
+    m.Set(alt.root, alt.exact, alt.from, alt.slotread);
     m.alts[0].classread = alt.classread;
     m.alts[0].projected = alt.projected;
     m.writable = true;
@@ -3548,10 +3918,10 @@ inline Val TypeCheck::RetAltVal(FnSpec *spec, const RootAlt &alt, vector<Val> &a
     auto first = true;
     for (size_t p = 0; p < spec->params.size() && p < argvals.size(); p++) {
         auto view = ProjectedFrom(alt.root, ViewClassOf(spec, p));
-        if (!ProjectedFrom(alt.root, spec->params[p]->ref.Root()) && !view) continue;
+        if (!ProjectedFrom(alt.root, ParamClass(spec, p)) && !view) continue;
         auto &a = argvals[p];
         auto x = m;
-        auto base = view ? ViewClassOf(spec, p) : spec->params[p]->ref.Root();
+        auto base = view ? ViewClassOf(spec, p) : ParamClass(spec, p);
         auto ar = ProjectClass(alt.root, base,
                                view ? a.held.AsRoots() : ClassArgRoots(spec->argtypes[p], a));
         x.TakeAlts(alt.exact || alt.projected ? ar : Bounds(ar));
@@ -3576,21 +3946,8 @@ inline Val TypeCheck::CallResult(Call *c, FnSpec *spec, vector<Val> &argvals) {
     lastcallrets.clear();
     // The record read: the callee's own, or a back edge's the round before's
     // (RecordOf) -- none in a cycle's first round, whose result then points
-    // nowhere yet. A back edge reuses the body whatever it passes (§7.8), and
-    // a parameter the key gave static data has no class for a record to
-    // name, so no mapping reaches what a back edge passes it instead: a
-    // holder result such a back edge gets outlives nothing and may point
-    // into a grow-shrink array. A reference result is mapped as recorded,
-    // which parsers rely on where the entry call passes a literal key and
-    // the back edges views of the input (samples/18_json).
+    // nowhere yet.
     auto rec = RecordOf(spec);
-    auto unkeyed = false;
-    for (size_t p = 0; spec->inprogress && p < spec->params.size() && p < argvals.size(); p++) {
-        auto pt = spec->argtypes[p];
-        if ((IsRefOrSlice(pt) || HoldsPlainRef(pt)) && spec->roots[p].cls == 0 &&
-            ClassArgRoots(pt, argvals[p]).Root())
-            unkeyed = true;
-    }
     for (size_t i = 0; i < spec->rets.size(); i++) {
         Val v;
         v.type = spec->rets[i];
@@ -3599,18 +3956,7 @@ inline Val TypeCheck::CallResult(Call *c, FnSpec *spec, vector<Val> &argvals) {
             RetRoot none;
             auto &ri = rec && i < rec->retroots.size() ? rec->retroots[i] : none;
             auto backedge = spec->inprogress;
-            if (backedge && holder && unkeyed) {
-                // A root of this activation's own that outlives nothing it
-                // could be stored in and may point into a grow-shrink array:
-                // the result is passed down, and returning it is returning
-                // a reference rooted in the activation (RecordReturn).
-                auto t = ast.NewVarDef();
-                t->name = "<recursive result>";
-                t->depth = CurDepth();
-                t->ownerspec = CurRealFrame().spec;
-                t->growshrink = true;
-                v.Set(t, false);
-            } else if (holder && !backedge && ri.heldparam >= 0 &&
+            if (holder && !backedge && ri.heldparam >= 0 &&
                        ri.heldparam < (int)argvals.size()) {
                 // The holder argument handed back: what it held, each where it
                 // came from, rather than what the parameter's class bounds.
@@ -3690,8 +4036,10 @@ inline void TypeCheck::ReturnThroughCalls(Val &v, int tf, Return *r) {
         if (frames[k].isfunval || !s || s == frames[tf].spec) continue;
         s->storesout = true;
         auto classof = [&](const RootAlt &a) {
-            return a.root && find(s->classroots.begin(), s->classroots.end(), a.root) !=
-                                 s->classroots.end();
+            auto r = a.root;
+            while (r && r->componentowner) r = r->componentowner;
+            return r && find(s->classroots.begin(), s->classroots.end(), r) !=
+                            s->classroots.end();
         };
         for (auto &a : mapped.alts)
             if (a.root && a.root->ownerspec == s)
@@ -3766,9 +4114,17 @@ inline void TypeCheck::CheckReturn(Return *r) {
         tf = (int)frames.size() - 1;
         if (!frames[tf].sf) Error(r, "return outside of a function");
     }
-    // A return written in a defer body, or in a function value written in
-    // one, would leave the body (§6.6), whichever function it exits.
-    if (deferbodies && InDeferBody()) Error(r, "return cannot leave a defer body (§6.6)");
+    // A return written in a defer body, or in a function value written in or
+    // called from one, would leave the body (§6.6), whichever function it exits.
+    auto leavesdefer = InDeferBody();
+    if (!leavesdefer && frames.back().isfunval && tf + 1 < (int)frames.size())
+        for (auto i = frames[tf + 1].scopebase; i < (int)scopes.size(); i++)
+            if (scopes[i].kind == SK_DEFER) leavesdefer = true;
+    if (deferbodies && leavesdefer) Error(r, "return cannot leave a defer body (§6.6)");
+    if (frames[tf].sf->coro && frames[tf].spec && frames[tf].spec->coro) {
+        CheckCoroReturn(r, tf);
+        return;
+    }
     auto tspec = frames[tf].spec;
     r->target = frames[tf].sf;
     r->targetspec = tspec;
@@ -3848,8 +4204,21 @@ inline void TypeCheck::CheckReturn(Return *r) {
                              "globals or static data");
             }
         }
+        for (size_t i = 0; i < vals.size(); i++)
+            DeferShrinksAtExit(r, vals[i], expectone(i) ? expectone(i) : vals[i].type,
+                               frames[tf].scopebase, "return");
         RecordReturn(tspec, vals, r);
     }
+    // The return leaves every scope of its function, and of the calls
+    // between here and it: nothing they declared may still hold a linear
+    // value, but for a trusted fn's linear parameters at its own return.
+    auto local = tf == (int)frames.size() - 1;
+    RequireLinearConsumed(frames[tf].varbase, r,
+                          local ? string("this return")
+                                : cat("this return, which leaves ", frames[tf].sf->name,
+                                      " and the calls between"),
+                          local && frames[tf].sf->trusted ? tspec : nullptr);
+    RunLinearClaims(frames[tf].scopebase);
     NoteExit(tf);
     reachable = false;
 }
@@ -3863,11 +4232,11 @@ inline FnSpec *TypeCheck::EnsureThreadSpec(SFunction *sf, Line l) {
     if (sf->brokensig) throw Abandoned {};
     // One an earlier spawn made, the checks below passed: a call makes none
     // (GetOrCreateSpec).
-    if (!sf->specs.empty()) {
+    if (auto &made = SpecsOf(sf); !made.empty()) {
         // Its one check failed (FnSpec::failed): what that reported stands
         // for this spawn too.
-        if (sf->specs[0]->failed) throw Abandoned {};
-        return sf->specs[0];
+        if (made[0]->failed) throw Abandoned {};
+        return made[0];
     }
     if (!sf->generics.empty()) Error(l, cat("thread_fn ", sf->name, " cannot be generic"));
     if (sf->has_rets) Error(l, cat("thread_fn ", sf->name, " cannot return values"));
@@ -3886,7 +4255,7 @@ inline FnSpec *TypeCheck::EnsureThreadSpec(SFunction *sf, Line l) {
     RootArg noview;
     noview.cls = -1;
     spec->views.resize(spec->argtypes.size(), noview);
-    sf->specs.push_back(spec);
+    SpecsOf(sf).push_back(spec);
     CheckSpecBody(spec, nullptr, l);
     return spec;
 }
@@ -3901,17 +4270,19 @@ inline Val TypeCheck::CheckFunValCall(Call *c, const FnValBind &fb, TypeExpr *ex
     if (fb.named) {
         vector<SFunction *> cands = fb.set ? *fb.set : vector<SFunction *> { fb.named };
         Node *nopre = nullptr;
-        return ResolveCall(c, cands, fb.env, fb.named->name, nullptr, nopre, reachable,
+        return ResolveCall(c, cands, fb.env, fb.named->name, nullptr, nopre, MarkFlow(),
                            nullptr, expected);
     }
     auto fv = fb.fv;
-    auto entryreach = reachable;
     // The body runs in this body's state, as part of the calling statement:
     // kills hold neither into it nor out of it (Kill), as across any call.
     cur.kills.clear();
     if (!c->tyargs.empty()) Error(c, "a block takes no type arguments");
     vector<Val> argvals;
     argvals.reserve(c->args.size());
+    // Checked again against the parameters below, from here, as a call's
+    // are (ResolveCall).
+    auto entry = MarkFlow();
     for (auto a : c->args) {
         PathScope ps(*this, a);
         auto v = CheckV(a, nullptr);
@@ -3948,13 +4319,16 @@ inline Val TypeCheck::CheckFunValCall(Call *c, const FnValBind &fb, TypeExpr *ex
             auto nt = NaturalType(argvals[i]);
             if (!nt || nt->kind == TY_VOID || nt == fntype)
                 Error(c->args[i], "cannot infer a type for this argument");
+            // An untyped parameter borrows a linear value, as a function's
+            // does.
+            if (nt->lq) nt = ast.BorrowedOf(nt);
             ptypes.push_back(nt);
         }
         if (!params[i].type || params[i].type->kind != TY_SLICE) NoArrayJoin(argvals[i]);
     }
+    LoadSliceArgs(argvals, ptypes);
     RefSliceArgs(argvals, ptypes, c->line);
-    auto argsreach = reachable;
-    reachable = entryreach;
+    RewindFlow(entry);
     {
         DestScope ds(*this, Dest {});
         for (size_t i = 0; i < ptypes.size(); i++) {
@@ -3971,20 +4345,13 @@ inline Val TypeCheck::CheckFunValCall(Call *c, const FnValBind &fb, TypeExpr *ex
     // Check the body inline, with lookups chaining to the definer. The body
     // checked here is an environment of its own (FnSpec::isfunval), so what
     // it declares and specializes captures this clone's variables.
-    reachable = reachable && argsreach;
     auto named = NamedSpec(fb.env);
     auto env = ast.NewFunValEnv();
     env->sf = named ? named->sf : nullptr;
     env->lexparent = fb.env;
     // A block runs inside the function calling it, as text of the function
-    // it was written in: a checkfree caller takes only one written in a
-    // checkfree function (§7.14).
+    // it was written in.
     auto writer = named ? named->sf : CurRealFrame().sf;
-    if (auto t = TextFn(); t && t != writer && t->checkfree && !(writer && writer->checkfree))
-        Error(c, cat("checkfree fn ", t->qname, " calls a block written in ",
-                     writer ? cat("fn ", writer->qname) : string("a global initializer"),
-                     ", which is not checkfree: the bounds checks left in it would run "
-                     "inside ", t->qname, " (§7.14)"));
     Frame f;
     f.sf = writer;
     f.spec = CurRealFrame().spec;
@@ -4002,6 +4369,21 @@ inline Val TypeCheck::CheckFunValCall(Call *c, const FnValBind &fb, TypeExpr *ex
     for (size_t i = 0; i < params.size(); i++) {
         auto vd = NewVar(params[i].name, ptypes[i], c->line, params[i].isvar);
         vd->assigned = vd->maybeassigned = true;
+        TrackLinear(vd);
+        // A borrow of what a linear variable holds or points at: a take()
+        // through it is one through that variable (LinearPath).
+        if (linearused && !params[i].isvar && IsPlainRef(ptypes[i]) && !ptypes[i]->lq) {
+            auto an = c->args[i];
+            while (auto u = Is<Unary>(an)) an = u->child;
+            if (auto id = Is<Ident>(an); id && id->vdef) {
+                auto src = id->vdef;
+                auto ht = src->narrowed ? src->narrowed : src->type;
+                if (src->linearalias) vd->linearalias = src->linearalias;
+                else if (src->linear && ht &&
+                         (IsPlainRef(ht) ? ht->lq : LinearPointee(ht) != nullptr))
+                    vd->linearalias = src;
+            }
+        }
         if (IsRefOrSlice(ptypes[i])) {
             BindRefProvenance(vd, argvals[i]);
             if (ptypes[i]->cq) vd->ref.writable = false;
@@ -4031,6 +4413,10 @@ inline Val TypeCheck::CheckFunValCall(Call *c, const FnValBind &fb, TypeExpr *ex
             DestScope rd(*this, dest);
             v = CheckValue(c->fvbody->tail, nullptr);
             NoRelRefCopy(c->fvbody->tail, v.type);
+            // The block's value is the call's: a linear one moves into it.
+            if (v.type && !v.isnull && !v.emptyarr && (linearused || v.type->lq) &&
+                HoldsLinear(v.type))
+                ConsumeLinear(c->fvbody->tail, v.pointee);
         }
     }
     // Storage provenance is supplied independently of a destination type:
@@ -4050,6 +4436,9 @@ inline Val TypeCheck::CheckFunValCall(Call *c, const FnValBind &fb, TypeExpr *ex
     PopScope();
     frames.pop_back();
     cur.kills.clear();
+    // The block's parameters and locals end with it, before whatever
+    // receives its value, as a bare block's do.
+    CheckBranchRoot(v, CurDepth(), c->fvbody->tail, "block");
     // The result has the calling statement's lifetime (§9.2), with no
     // storage to bind by reference even where the tail names a variable.
     // Fresh construction still uses the receiver (BuiltWhereReceived).
@@ -4124,6 +4513,24 @@ inline bool TypeCheck::RelativeDestination(const Roots &source, Dest dest, Node 
 
 inline void TypeCheck::CheckCalleeRelative(Call *call, FnSpec *spec, vector<Val> &args) {
     if (!reachable) return;
+    // A named variable array is built in place with its length prefix in
+    // front of it (§7.3). A receiver of another representation takes its
+    // elements without that prefix, moved together, which keeps their links
+    // to one another, but not one to the array as a whole (§3.9).
+    auto rt = spec->rets.empty() ? nullptr : spec->rets[0];
+    if (rt && rt->kind == TY_ARRAY && rt->arr->akind == A_VAR &&
+        !ResultLayoutFits(rt, callresulttype) && NamedResultOf(spec)) {
+        vector<TypeExpr *> pointees;
+        SelfRelPointees(rt->arr->sub, pointees);
+        for (auto p : pointees)
+            if (TypeEq(p, rt) || CanContain(p, rt))
+                Error(call, cat("the result of ", spec->sf->name, ", a named ", TypeStr(rt),
+                                ", is received as ", TypeStr(callresulttype), ", which keeps "
+                                "its elements without the ", TypeStr(rt), " around them; a "
+                                "self-relative reference in them may point at that ",
+                                TypeStr(rt), " as a whole (§3.9): receive it as ",
+                                TypeStr(rt), ", or return the receiver's type"));
+    }
     auto rec = RecordOf(spec);
     if (!rec) return;
     // A recursive call may append to this very record through its caller.

@@ -21,7 +21,7 @@ conventions, and the builtins and language rules it required (§8). It
 preserves the reasoning at the time. Later changes include `const` types,
 namespaces, generic aliases, serialization, graphics, physics, user
 interfaces, directories and atomic replacement in `os`, and the `base64`,
-`csv`, `json` and `regex` modules; some rules and limitations below have
+`csv`, `json`, `regex` and `time` modules; some rules and limitations below have
 therefore been superseded. See `../stdlib.md` for the current API and
 `../goose_spec.md` for current language rules. References of the form §N
 refer to that specification.
@@ -273,6 +273,8 @@ constant (§2): `format(out, 'x')` appends `120`, and a byte is appended with
 | `stdlib/math.goose` | — | libm as `extern fn`, `PI`/`TAU`, `radians`/`degrees`, `is_nan`/`is_inf` | `extern fn` |
 | `stdlib/dictionary.goose` | `std` | `dictionary<K, V>` and its functions | `default<T>()` |
 | `stdlib/vec.goose` | `std`, `math` | `vec2/3/4<T>`, `float*`, `double*`, `int*`, vector functions | — |
+| `stdlib/mat.goose` | `vec`, `math` | `float2x2`…`double4x4` (fixed arrays of columns), transforms, cameras | §6.1 elementwise math on fixed arrays |
+| `stdlib/quat.goose` | `mat`, `vec`, `math` | `quat<T>`, `floatq`, `doubleq`, rotations, slerp, conversions to and from matrices | — |
 | `stdlib/os.goose` | `std` | files, stdio, arguments, environment, time, sleep, entropy | `extern fn`, runtime C in `src/runtime/runtime_os.h` |
 
 `import std;` must be written explicitly; nothing is imported
@@ -308,10 +310,14 @@ fn rem<T>(a: T, b: T) -> T         // integers; pairs with `/`
 fn div_euclid<T>(a: T, b: T) -> T  // integers; pairs with `%`
 fn sign<T>(x: T) -> T           // -1, 0, 1 at x's type; f32/f64 overloads
 fn lerp(a: f64, b: f64, t: f64) -> f64      // and an f32 overload
-fn next_pow2(x: i64) -> i64     // smallest power of two >= max(x, 1)
+fn next_pow2(x: i64) -> i64     // smallest power of two >= max(x, 1); asserts x <= 2^62
 fn popcount(x: u64) -> i64
 fn clz(x: u64) -> i64           // 64 for x == 0
 fn ctz(x: u64) -> i64           // 64 for x == 0
+fn mul_hi(a: u64, b: u64) -> u64            // the high 64 bits of a * b
+fn mul_wide(a: u64, b: u64) -> u64, u64     // a * b as high, low
+fn add_carry(a: u64, b: u64, c: u64) -> u64, u64   // a + b + c, carry; c != 0 is 1
+fn sub_borrow(a: u64, b: u64, c: u64) -> u64, u64  // a - b - c, borrow; c != 0 is 1
 fn rotl<N>(x: u32, n: N) -> u32 // and u64, and rotr; n modulo the width
 fn byte_swap(x: u32) -> u32     // and u16, u64
 fn is_pow2<T>(x: T) -> bool
@@ -401,7 +407,7 @@ own xorshift. To seed from the OS, use `os`'s `random_seed()`.
 
 ```goose
 fn each_rev<T, F>(xs: T[:])                    // F(x), last to first
-fn each_chunk<T, F>(xs: T[:], n: i64)          // F(chunk: T[:], i); the last chunk may be short
+fn each_chunk<T, F>(xs: T[:], n: i64)          // F(chunk: T[:], i); asserts n > 0; last chunk may be short
 fn find<T, F>(xs: T[:]) -> T?                  // first x with F(x), as a reference; null if none
 fn find_index<T, F>(xs: T[:]) -> i64           // …or its index, -1 if none
 fn position<T>(xs: T[:], v: T) -> i64          // first i with xs[i] == v, -1 if none
@@ -448,7 +454,8 @@ which uses the empty-array declaration of §8.5. `sum` needs `default<T>()`;
 
 ```goose
 fn fill<T>(xs: T[:], v: T)
-fn copy_into<T>(dst: T[:], src: T[:])            // asserts equal lengths; memmove semantics
+fn copy_from<T>(dst: T[:], src: T[:])            // asserts equal lengths; memmove semantics
+fn copy_into<T>(dst: T[:], src: T[:])            // deprecated name of copy_from; a call warns
 fn reverse<T>(xs: T[:])
 fn sort<T>(xs: T[:])                             // by <
 fn sort<T, F>(xs: T[:])                          // by F(a, b); unstable, in place, no allocation
@@ -537,12 +544,12 @@ queue container; a limited `[..k]` inside a struct works too.
 ### 4.8 Strings
 
 ```goose
-fn format_int(out: u8[>..]&, v: i64, base: i64, width: i64, pad: u8)   // base 2..36, right-aligned
-fn format_uint(out: u8[>..]&, v: u64, base: i64, width: i64, pad: u8)
-fn format_flt(out: u8[>..]&, v: f64, decimals: i64)   // fixed decimals
+fn format_int<B>(out: B&, v: i64, base: i64 = 10, width: i64 = 0, padc: u8 = ' ')   // base 2..36, right-aligned
+fn format_uint<B>(out: B&, v: u64, base: i64 = 10, width: i64 = 0, padc: u8 = ' ')
+fn format_flt<B>(out: B&, v: f64, decimals: i64)   // fixed decimals
 fn parse_int(s: u8[:]) -> i64, bool              // optional sign, base 10, whole string
 fn parse_int(s: u8[:], base: i64) -> i64, bool
-fn parse_flt(s: u8[:]) -> f64, bool              // sign, fraction, exponent; correctly rounded
+fn parse_flt(s: u8[:]) -> f64, bool              // sign, fraction, exponent, or inf/-inf/nan; correctly rounded
 fn compare(a: u8[:], b: u8[:]) -> i64            // bytewise lexicographic: -1, 0, 1
 fn trim(s: u8[:]) -> u8[:]                       // ASCII whitespace; a sub-slice, no copy
 fn trim_start(s: u8[:]) -> u8[:]
@@ -748,6 +755,7 @@ fn clock() -> f64                                    // monotonic, high resoluti
 fn time_ns() -> i64      fn clock_ns() -> i64
 fn sleep(seconds: f64)   fn sleep_ms(ms: i64)
 fn random_seed() -> u64                              // OS entropy, for rng
+fn random_bytes(out: u8[:]) -> bool                  // OS CSPRNG, for keys and nonces
 ```
 
 Directory listing, subprocesses, sockets and date formatting are not in v1.
@@ -816,7 +824,8 @@ Both are diverging calls: code after them is unreachable, so a branch that
 ends in one gives no value (§6.4). `abort` prints `goose runtime error:
 <msg>` and exits nonzero, like the checked aborts of §9.3; `exit` flushes
 and exits with the code. The library uses `abort` for contract violations
-that are not plain `assert`s (an unknown base in `format_int`).
+that are not plain `assert`s (an unknown base in `format_int` or
+`format_uint`).
 
 ### 8.4 `extern fn` (spec §7.10)
 
@@ -1105,8 +1114,9 @@ These operations can be expressed using existing functions and short loops:
   (`bench/design.md`); `read_file` into a `u8[>..]` and spec TODO 16's
   whole-region copy are the way to do it, and typed `read_u32_le`-style
   accessors can wait for a format that needs them.
-* Date/time formatting, directories, subprocesses, networking: `os` grows
-  when a program needs them, one extern at a time.
+* Local time and named time zones, directories, subprocesses, networking:
+  `os` grows when a program needs them, one extern at a time. UTC calendar
+  arithmetic and RFC 3339 text are in the separate `time` module.
 * Thread helpers: `thread_fn`s take no function values and no generics
   (§11.2), so a `parallel_for` cannot be written in the library. A
   `wait_all(ids: i64[:])` loop is one line. Revisit with spec TODO 9.

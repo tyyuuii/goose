@@ -83,8 +83,15 @@ inline void CodeGen::RelParts(const Loc &lv, string &faddr, string &off) {
 // address, or, for an `in pool` reference, the pool's base biased by one
 // so that a target at the base still encodes non-zero and 0 stays null.
 inline string CodeGen::RelOrigin(TypeExpr *rt, const string &faddr) {
-    if (!rt->ref->pool) return faddr;
-    return cat("(", PoolBase(rt->ref->pool), " - 1)");
+    auto base = rt->ref->pool ? PoolBase(rt->ref->pool) : faddr;
+    if (splitrelroot) base = cat("(uintptr_t)(", base, ")");
+    return rt->ref->pool ? cat("(", base, " - 1)") : base;
+}
+
+inline string CodeGen::RelTarget(TypeExpr *rt, const string &faddr, const string &off) {
+    auto org = RelOrigin(rt, faddr);
+    if (splitrelroot) return cat("(uint8_t *)(", org, " + (uintptr_t)(", off, "))");
+    return cat(org, " + ", off);
 }
 
 // The pointee of `p`, a plain pointer to a fixed-class value of type t, as a
@@ -114,7 +121,7 @@ inline void CodeGen::DerefLoc(Loc &lv) {
         string faddr, off;
         RelParts(lv, faddr, off);
         auto p = T();
-        L("uint8_t *", p, " = ", RelOrigin(lv.t, faddr), " + ", off, ";");
+        L("uint8_t *", p, " = ", RelTarget(lv.t, faddr, off), ";");
         auto nl = BytesLoc(p, r.sub, lv);
         lv = nl;
         return;
@@ -170,8 +177,9 @@ inline void CodeGen::DerefLoc(Loc &lv) {
 // Resolves a location reached through a reference that can be rebound
 // (Loc::viaref) to the addresses it names now, for code that runs before its
 // later uses and may rebind that reference. A resizable is its header's
-// address; a stack whose top this body caches keeps its name, being named by
-// a binding nothing rebinds.
+// address, or, where it has no header of its own, its elements' address and
+// its count's; a stack whose top this body caches keeps its name, being named
+// by a binding nothing rebinds.
 inline void CodeGen::PinLoc(Loc &lv) {
     if (lv.val) {
         auto p = T();
@@ -181,8 +189,21 @@ inline void CodeGen::PinLoc(Loc &lv) {
         auto p = T();
         L("uint8_t *", p, " = ", lv.s, ";");
         lv.s = p;
+    } else if (lv.hdr.empty()) {
+        // A resizable laid out in its holder's run, after fields of fixed or
+        // variable size (a tail, or a struct ending in one), has no header of
+        // its own: its elements start at lv.s, and its count is the holder's
+        // header's.
+        if (lv.lenlv.empty())
+            Fail(Line {}, cat("internal: a resizable ", Mangle(lv.t),
+                              " reached through a reference has neither a header nor a count"));
+        auto p = T();
+        L("uint8_t *", p, " = ", lv.s, ";");
+        lv.s = p;
+        auto n = T();
+        L("int64_t *", n, " = &(", lv.lenlv, ");");
+        lv.lenlv = cat("(*", n, ")");
     } else {
-        assert(!lv.hdr.empty());
         auto h = T();
         L("gs_rhdr *", h, " = &(", lv.hdr, ");");
         lv.hdr = cat("(*", h, ")");
@@ -687,12 +708,12 @@ inline CodeGen::Loc CodeGen::IndexLoc(Loc lv, Node *idxnode, Line ln, bool nobc)
         return r;
     }
     assert(IsFix(v.elem));   // Variable elements are never indexed (TC).
-    // A number of 2, 4 or 8 bytes is indexed through a pointer to its type,
+    // A number of 1, 2, 4 or 8 bytes is indexed through a pointer to its type,
     // which keeps the index scaled in the address. As a byte offset the C
     // compiler folds the scale into the index's own shift (`(j >> 5) * 4`
     // becomes `(j >> 3) & -4`) and loses the scaled addressing mode.
     auto esz = FixedSize(v.elem);
-    if ((v.elem->kind == TY_INT || v.elem->kind == TY_FLT) && (esz == 2 || esz == 4 || esz == 8)) {
+    if ((v.elem->kind == TY_INT || v.elem->kind == TY_FLT) && (esz == 1 || esz == 2 || esz == 4 || esz == 8)) {
         auto r = BytesLoc(v.elems, v.elem, lv);
         r.s = cat("(((", CT(v.elem), " *)(", v.elems, "))[", ix, "])");
         return r;
@@ -771,7 +792,7 @@ inline void CodeGen::EmitHoistedCheck(Index *ta, Index *ea, const string &c) {
 
 inline CodeGen::Loc CodeGen::GenLoc(Node *n) {
     if (auto it = fillvalues.find(n); it != fillvalues.end()) return it->second;
-    if (auto id = Is<Ident>(n)) {
+    if (auto id = Is<Ident>(n); id && !id->genericint) {
         assert(id->vdef);
         return VarLoc(id->vdef);
     }
@@ -795,8 +816,17 @@ inline CodeGen::Loc CodeGen::GenLoc(Node *n) {
     // note on data-stack top caching).
     if (auto u = Is<Unary>(n); u && u->op == T_BITAND &&
         (Is<Ident>(u->child) || Is<Dot>(u->child) || Is<Index>(u->child)) &&
-        u->child->exprtype && u->child->exprtype->kind != TY_REF)
-        return GenLoc(u->child);
+        u->child->exprtype) {
+        if (u->child->exprtype->kind != TY_REF) return GenLoc(u->child);
+        // `&r` of a reference to a resizable is the referent, reached as a
+        // field or element through r is. A temporary would construct the
+        // value from this same node's location, without end.
+        if (IsResz(n->exprtype)) {
+            auto lv = GenLoc(u->child);
+            DerefLoc(lv);
+            return lv;
+        }
+    }
     // Any other expression: an addressed temporary (TC's LValueBase).
     Loc l;
     l.t = n->exprtype;
@@ -892,8 +922,11 @@ inline string CodeGen::RzTemp(TypeExpr *t, string &stk) {
     stk = AllocStk(false);
     auto h = T();
     if (IsFrameObj(t)) {
+        // Set before the fixed fields are built, as DeclStackLocal does.
+        auto base = cat(FoTailHdr(t, h), ".base");
         L(CT(t), " ", h, ";");
-        SaveBase(false, stk, cat(FoTailHdr(t, h), ".base"));
+        L(base, " = ", Top(stk), ";");
+        SaveBase(false, stk, base);
     } else {
         L("gs_rhdr ", h, " = { ", Top(stk), ", 0 };");
         SaveBase(false, stk, cat(h, ".base"));
@@ -999,6 +1032,15 @@ inline CodeGen::Loc CodeGen::FieldLocAt(Loc lv, int fieldidx) {
 // a bytes-class value. Both follow the node's checked exprtype, which
 // already encodes operand unification and reference decay.
 
+inline bool CodeGen::IsDivergeStmt(Node *n) {
+    return Is<Return>(n) || Is<Break>(n) || Is<Continue>(n);
+}
+
+inline string CodeGen::DivergeX(Node *n) {
+    GenStmt2(n);
+    return "0";
+}
+
 inline bool CodeGen::IsCtl(Node *n) {
     return Is<IfExpr>(n) || Is<MatchExpr>(n) || Is<Block>(n) || Is<EarlyBlock>(n) ||
            Is<LoopExpr>(n) || Is<InlineBlock>(n);
@@ -1018,13 +1060,13 @@ inline string CodeGen::LoadLoc(Loc lv, TypeExpr *et, Line ln) {
         auto &r = *lv.t->ref;
         string faddr, off;
         RelParts(lv, faddr, off);
-        auto org = RelOrigin(lv.t, faddr);
         auto ov = T(), p = T();
+        auto target = RelTarget(lv.t, faddr, ov);
         L("int64_t ", ov, " = ", off, ";");
         // Offset 0 is null only for the optional spelling (§3.9); a
         // non-optional slot holds a reference, so the address is the sum.
-        if (r.optional) L("uint8_t *", p, " = ", ov, " ? ", org, " + ", ov, " : NULL;");
-        else L("uint8_t *", p, " = ", org, " + ", ov, ";");
+        if (r.optional) L("uint8_t *", p, " = ", ov, " ? ", target, " : NULL;");
+        else L("uint8_t *", p, " = ", target, ";");
         // Relative references never point at resizables: pool elements
         // are at most variable-class (§3.3).
         assert(!IsResz(r.sub));
@@ -1208,6 +1250,15 @@ inline string CodeGen::GenRefVal(Node *child, Line ln) {
 // GenX, loading the pointee when an optimizer splice left a reference
 // where the context's checked type had already decayed.
 inline string CodeGen::GenXD(Node *n, TypeExpr *want) {
+    if (IsDivergeStmt(n)) {
+        GenStmt2(n);
+        if (want && !IsVoidT(want) && IsFix(want)) {
+            auto d = T();
+            FixedLocal(want, d, "{0}");
+            return d;
+        }
+        return "0";
+    }
     if (auto it = fillvalues.find(n); it != fillvalues.end())
         return LoadLoc(it->second, want, n->line);
     if (AdaptsToLimited(n, want)) {
@@ -1353,7 +1404,8 @@ inline void CodeGen::GenBranch(Node *n, bool when, string lbl, int exitscope) {
         auto restores = false;
         if (exitscope >= 0)
             for (auto i = exitscope; i < (int)cscopes.size(); i++)
-                restores = restores || !cscopes[i].saves.empty();
+                restores = restores || !cscopes[i].saves.empty() ||
+                           !cscopes[i].abandons.empty() || !cscopes[i].defers.empty();
         if (!restores) {
             L(c.empty() ? "" : cat("if (", c, ") "), "goto ", lbl, ";");
             return;
@@ -1553,6 +1605,7 @@ inline string CodeGen::CtlValX(Node *n) {
 
 // A non-control node's value routed to a destination.
 inline void CodeGen::LeafAny(Node *n, const Dst &d) {
+    if (IsDivergeStmt(n)) { GenStmt2(n); return; }
     if (d.k == DK_STACK) { GenConstruct(n, d.s, d.t, d.lenlv); return; }
     if (d.k == DK_LVALUE) {
         if (d.pool) { L(d.s, " = ", GenPrefVal(n), ";"); return; }
@@ -1561,8 +1614,18 @@ inline void CodeGen::LeafAny(Node *n, const Dst &d) {
         // assigning it from a temporary would copy the temporary's offsets.
         if ((Is<StructLit>(n) || Is<ArrayLit>(n)) && HasRelRef(n->exprtype)) {
             FixedLitAt(n, d.s);
+        } else if (auto sl = Is<StructLit>(n); sl && d.fresh && d.t && PtrAbi(d.t) &&
+                   TEq(d.t, n->exprtype)) {
+            // Nothing reads a fresh destination: built there, not in a
+            // temporary copied over (StructLit::CgX). Without d.fresh,
+            // fixed_pointer_abi's from_global prints otherwise at -O2.
+            if (HasUninitSlots(n->exprtype)) L("GS_MEMZERO(&", d.s, ", sizeof(", d.s, "));");
+            StructLitAt(sl, d.s, false);
         } else {
-            L(d.s, " = ", GenXD(n, d.t), ";");
+            // A named result already where it is returned to (OpenIbFixed)
+            // needs nothing.
+            auto x = GenXD(n, d.t);
+            if (x != d.s) L(d.s, " = ", x, ";");
         }
         return;
     }
@@ -1652,8 +1715,7 @@ inline string CodeGen::StrRaw(const string &v) {
     // The checker admits no write to a literal (§9.5), so the data is C
     // const and a hole in the analysis faults rather than corrupting; the
     // cast keeps the slice and copy sites at their plain pointer type.
-    Append(pdata, "static const uint8_t ", name, "[", v.size() ? v.size() : 1, "] = ", CStr(v),
-           ";\n");
+    StaticData(pdata, cat("const uint8_t ", name, "[", v.size() ? v.size() : 1, "]"), CStr(v));
     auto expr = cat("((uint8_t *)", name, ")");
     strdata[v] = expr;
     return expr;
@@ -1666,12 +1728,15 @@ inline string CodeGen::BlobRaw(const string &v) {
     auto it = blobdata.find(v);
     if (it != blobdata.end()) return it->second;
     auto name = Unique(cat("gs_blob", blobdata.size()));
-    Append(pdata, "static const uint8_t ", name, "[", v.size() ? v.size() : 1, "] = {");
+    auto decl = cat("const uint8_t ", name, "[", v.size() ? v.size() : 1, "]");
+    if (splitbuild) Append(pdata, "#ifdef GS_SPLIT_OWNER\n", decl, " = {");
+    else Append(pdata, "static ", decl, " = {");
     for (size_t i = 0; i < v.size(); i++) {
         if (i % 24 == 0) pdata += "\n   ";
         Append(pdata, " ", (int)(uint8_t)v[i], ",");
     }
     pdata += "\n};\n";
+    if (splitbuild) Append(pdata, "#else\nextern ", decl, ";\n#endif\n");
     auto expr = cat("((uint8_t *)", name, ")");
     blobdata[v] = expr;
     return expr;
@@ -1698,12 +1763,11 @@ inline string CodeGen::GenStrBytes(StrLit *s) {
         } while (v);
         enc.assign((char *)lenbuf, nn);
         enc += s->val;
-        Append(pdata, "static const uint8_t ", name, "[", enc.size(), "] = ", CStr(enc),
-               ";\n");
+        StaticData(pdata, cat("const uint8_t ", name, "[", enc.size(), "]"), CStr(enc));
     } else {
-        Append(pdata, "static const struct { ", IntCT(ls), " len; uint8_t s[",
-               s->val.size() ? s->val.size() : 1, "]; } ", name, " = { ",
-               s->val.size(), ", ", CStr(s->val), " };\n");
+        StaticData(pdata, cat("const struct { ", IntCT(ls), " len; uint8_t s[",
+                              s->val.size() ? s->val.size() : 1, "]; } ", name),
+                   cat("{ ", s->val.size(), ", ", CStr(s->val), " }"));
     }
     auto expr = cat("((uint8_t *)&", name, ")");
     strval[key] = expr;
@@ -1766,7 +1830,7 @@ inline bool CodeGen::HasStmts(Node *n) {
 }
 
 inline bool CodeGen::EmitsStmts(Node *n) {
-    if (Is<Call>(n) || IsCtl(n) || Is<StrLit>(n)) return true;
+    if (Is<Call>(n) || IsCtl(n) || Is<StrLit>(n) || Is<Yield>(n)) return true;
     auto found = false;
     n->Children([&](Node *c) { found = found || EmitsStmts(c); });
     return found;
@@ -2042,7 +2106,12 @@ inline string CodeGen::GenSlice(SliceExpr *se, const string &into) {
     auto bound = [&](Node *b, bool fromend, const char *dflt) -> string {
         if (!b) return dflt;
         auto x = GenX(b);
-        if (fromend) return cat("(", lenv, " - (", x, "))");
+        if (fromend) {
+            auto xv = T();
+            L("uint64_t ", xv, " = (uint64_t)(", x, ");");
+            return cat("(", xv, " <= (uint64_t)", lenv, " ? (int64_t)((uint64_t)", lenv, " - ",
+                       xv, ") : -1)");
+        }
         return x;
     };
     auto lo = bound(se->lo, se->lo_from_end, "0");
@@ -2057,23 +2126,33 @@ inline string CodeGen::GenSlice(SliceExpr *se, const string &into) {
     // exprtype on the node; the slice value's own type comes from the
     // source element.
     auto et = se->exprtype->kind == TY_SLICE ? se->exprtype : ast.SliceOf(v.elem, se->line);
-    string data, len;
+    string sdata, slen;
     if (IsFix(v.elem)) {
         auto dp = v.typedelems ? v.elems
                                : cat("(", CT(v.elem), " *)(", v.elems, ")");
-        data = cat(dp, " + ", lov);
-        len = cat(hiv, " - ", lov);
+        sdata = cat(dp, " + ", lov);
+        slen = cat(hiv, " - ", lov);
     } else {
-        // Whole-array slices only (TC): elements are sequential bytes.
-        data = v.elems;
-        len = lenv;
+        // Sequential bytes: a lower bound is 0 or the index binder of a
+        // `for` over this sequence (TypeCheck::CheckCursorBound), whose
+        // cursor is that element's address.
+        sdata = v.elems;
+        auto zero = Is<IntLit>(se->lo);
+        if (se->lo && !(zero && zero->val == 0)) {
+            auto id = Is<Ident>(se->lo);
+            auto c = id ? cursors.find(id->vdef) : cursors.end();
+            if (c == cursors.end())
+                Fail(se->line, "internal: a slice's lower bound is not a loop's cursor");
+            sdata = c->second;
+        }
+        slen = cat(hiv, " - ", lov);
     }
     if (!into.empty()) {
-        L(into, ".data = ", data, "; ", into, ".len = ", len, ";");
+        L(into, ".data = ", sdata, "; ", into, ".len = ", slen, ";");
         return into;
     }
     auto t = T();
-    L(CT(et), " ", t, " = { ", data, ", ", len, " };");
+    L(CT(et), " ", t, " = { ", sdata, ", ", slen, " };");
     return t;
 }
 

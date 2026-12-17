@@ -7,10 +7,12 @@
 
 namespace goose {
 
-// In main.cpp: the runtime's text hash, the runtime object's C, and a path's directory.
+// In main.cpp: the runtime's text hash, the runtime object's C, a path's directory and the
+// running compiler's path.
 string RuntimeVersion();
 string RuntimeObjectSource();
 string DirOf(const string &path);
+string ExePath(const char *argv0);
 
 struct BuildOptions {
     bool debug = false;       // --debug: GS_DEBUG=1, debug information, no C optimization
@@ -45,16 +47,21 @@ struct Builder {
     FILE *msgs;
 
     // The compile flags of both styles: optimization, or debug information
-    // and none of it. Defines go into the C itself (main.cpp), never here.
+    // and none of it, then the toolchain's own cflags. Defines go into the C
+    // itself (main.cpp), never here.
     vector<string> CFlags() const {
+        vector<string> f;
         if (tc.style == "msvc") {
-            vector<string> f = { "/nologo" };
+            f = { "/nologo" };
             if (opts.debug) f.push_back("/Od"), f.push_back("/Zi");
             else f.push_back("/O2");
-            return f;
+        } else if (opts.debug) {
+            f = { "-O0", "-g" };
+        } else {
+            f = { "-O2" };
         }
-        if (opts.debug) return { "-O0", "-g" };
-        return { "-O2" };
+        for (auto &c : tc.cflags) f.push_back(c);
+        return f;
     }
 
     // The system libraries a program links beyond the C library, in the cc
@@ -77,12 +84,25 @@ struct Builder {
 
     // Runs `argv`, `what` being what it does ("compiling the runtime"), with
     // its output kept in `logfile`. False when it failed, after saying so.
-    bool Run(const vector<string> &argv, const string &what, const string &logfile) const {
-        if (opts.dryrun || opts.verbose) fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
-        if (opts.dryrun) return true;
-        fflush(msgs);
+    bool Run(const vector<string> &argv, const string &what, const string &logfile,
+             bool parallel = false) const {
         ProcessResult r;
-        {
+        if (parallel) {
+            if (opts.dryrun) {
+                fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
+                return true;
+            }
+            if (opts.verbose) ProgressPrint(CommandLineText(argv));
+            // ProgressStep is a stack, not a collection of independent jobs.
+            // Keep one parent step and print each worker's verbose output
+            // together rather than mixing pieces of different diagnostics.
+            r = RunProcess(argv, "", false, false);
+            if (opts.verbose && !r.output.empty())
+                ProgressPrint(cat(what, ":\n", r.output));
+        } else {
+            if (opts.dryrun || opts.verbose) fprintf(msgs, "%s\n", CommandLineText(argv).c_str());
+            if (opts.dryrun) return true;
+            fflush(msgs);
             ProgressStep step(what);
             r = RunProcess(argv, "", opts.verbose);
         }
@@ -102,13 +122,34 @@ struct Builder {
         return tc.style == "msvc" ? cat(lib, ".lib") : cat("-l", lib);
     }
 
+    // Whether CompileObject's `depfile` is MSVC's JSON (/sourceDependencies),
+    // not make's rule: cl's, where clang-cl writes make's through /clang:.
+    bool DepFileIsJson() const { return tc.style == "msvc" && tc.name != "clang-cl"; }
+
     // Compiles the C file `src` to the object `obj`, with `extra` flags
-    // (a package's includes and defines) after the usual ones.
+    // (a package's includes and defines) after the usual ones. With a
+    // `depfile`, the compiler writes there the files it read besides `src`
+    // (its headers, and any file it #includes): make's rule, or MSVC's JSON
+    // as DepFileIsJson says.
     bool CompileObject(const string &src, const string &obj, const string &what,
-                       const string &logfile, const vector<string> &extra = {}) const {
+                       const string &logfile, const vector<string> &extra = {},
+                       const string &depfile = "", bool parallel = false) const {
         vector<string> argv = { tc.cc };
         for (auto &f : CFlags()) argv.push_back(f);
         for (auto &f : extra) argv.push_back(f);
+        if (!depfile.empty()) {
+            if (DepFileIsJson()) {
+                argv.push_back("/sourceDependencies");
+                argv.push_back(depfile);
+            } else if (tc.style == "msvc") {
+                argv.push_back("/clang:-MMD");
+                argv.push_back(cat("/clang:-MF", depfile));
+            } else {
+                argv.push_back("-MMD");
+                argv.push_back("-MF");
+                argv.push_back(depfile);
+            }
+        }
         if (tc.style == "msvc") {
             argv.push_back("/c");
             argv.push_back(src);
@@ -120,7 +161,7 @@ struct Builder {
             argv.push_back("-o");
             argv.push_back(obj);
         }
-        return Run(argv, what, logfile);
+        return Run(argv, what, logfile, parallel);
     }
 
     // Links `objects` and the system libraries `libs` (LibFlag spellings)
@@ -133,7 +174,7 @@ struct Builder {
             argv.push_back("/nologo");
             argv.push_back("/LD");
             argv.push_back(cat("/Fe:", out));
-            argv.push_back(cat("/Fo:", builddir, "\\"));
+            argv.push_back(cat("/Fo:", builddir, "/"));
             for (auto &o : objects) argv.push_back(o);
             for (auto &l : libs) argv.push_back(l);
         } else {
@@ -158,10 +199,12 @@ struct Builder {
         for (auto &f : CFlags()) argv.push_back(f);
         if (tc.style == "msvc") {
             if (opts.shared) argv.push_back("/LD");
+            // clang-cl ignores cl's /F.
+            else argv.push_back(tc.name == "clang-cl" ? "/clang:-Wl,/STACK:67108864" : "/F67108864");
             argv.push_back(cat("/Fe:", exe));
-            argv.push_back(cat("/Fo:", builddir, "\\"));
-            if (opts.debug) argv.push_back(cat("/Fd:", builddir, "\\", PathStem(exe), ".pdb"));
-            argv.push_back(src);
+            if (!src.empty()) argv.push_back(cat("/Fo:", builddir, "/"));
+            if (opts.debug) argv.push_back(cat("/Fd:", builddir, "/", PathStem(exe), ".pdb"));
+            if (!src.empty()) argv.push_back(src);
             for (auto &o : objects) argv.push_back(o);
             for (auto &r : rsps) argv.push_back(cat("@", r));
         } else {
@@ -172,8 +215,32 @@ struct Builder {
                     argv.push_back("-fPIC");
                 #endif
                 argv.push_back("-shared");
+                #ifdef __linux__
+                    // A host linked by path must record the library's name,
+                    // not its build directory. -Xlinker keeps commas in it.
+                    argv.push_back("-Xlinker");
+                    argv.push_back("-soname");
+                    argv.push_back("-Xlinker");
+                    argv.push_back(filesystem::path(exe).filename().string());
+                #endif
+                // ld64 otherwise takes the library's install name from -o
+                // as written, often a relative path, which a host linked
+                // against it records and dyld then reads against the
+                // current folder. @rpath lets the host say where to look.
+                #ifdef __APPLE__
+                    argv.push_back(cat("-Wl,-install_name,@rpath/", BaseName(exe)));
+                #endif
+            } else {
+                #ifdef _WIN32
+                    auto r = opts.dryrun ? ProcessResult {} : RunProcess({ tc.cc, "-dumpmachine" });
+                    argv.push_back(r.output.find("msvc") != string::npos
+                                       ? "-Wl,/STACK:67108864"
+                                       : "-Wl,--stack,67108864");
+                #elif defined(__APPLE__)
+                    argv.push_back("-Wl,-stack_size,0x4000000");
+                #endif
             }
-            argv.push_back(src);
+            if (!src.empty()) argv.push_back(src);
             for (auto &o : objects) argv.push_back(o);
             argv.push_back("-o");
             argv.push_back(exe);
@@ -221,14 +288,15 @@ inline string RuntimeObject(const Builder &b) {
 }
 
 // What `goose build` does once the compiler has written the program's C to
-// `cfile` in `builddir`: finds the runtime object for the toolchain `tc`,
+// `cfiles` in `builddir`: finds the runtime object for the toolchain `tc`,
 // which built the native parts whose response files are `nativersps`
 // (native.h and builtin.h, found by the caller) in link order, a package's
 // before the packages it requires and the program's own C first of all, and
 // links the executable, or with --shared the shared library (lib<stem>.so,
 // lib<stem>.dylib or <stem>.dll), named by -o, the program's sidecar
 // (`output`) or the root file. The exit code.
-inline int BuildExecutable(const string &rootfile, const string &cfile, const string &builddir,
+inline int BuildExecutable(const string &rootfile, const string &cfile,
+                           const vector<string> &cfiles, const string &builddir,
                            const Toolchain &tc, const BuildOptions &opts, FILE *msgs,
                            const vector<string> &nativersps, const string &output) {
     Builder b { tc, opts, msgs };
@@ -261,7 +329,46 @@ inline int BuildExecutable(const string &rootfile, const string &cfile, const st
         auto exedirpath = filesystem::path(exe).parent_path();
         if (!exedirpath.empty()) filesystem::create_directories(exedirpath, ec);
     }
-    if (!b.Link(cfile, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
+    string src = cfile;
+    if (cfiles.size() > 1) {
+        // Each generated C unit gets its own object and log. Bound the
+        // concurrent compiler invocations, and only link after all succeed.
+        vector<string> unitobjects;
+        const char *ext = b.tc.style == "msvc" ? ".obj" : ".o";
+        for (auto &c : cfiles) unitobjects.push_back(cat(c, ext));
+        vector<char> ok(cfiles.size(), 0);
+        vector<exception_ptr> errors(cfiles.size());
+        auto compile = [&](size_t i) {
+            try {
+                ok[i] = b.CompileObject(cfiles[i], unitobjects[i],
+                                        cat("compiling ", cfiles[i]), cat(unitobjects[i], ".log"),
+                                        {}, "", true);
+            } catch (...) {
+                errors[i] = current_exception();
+            }
+        };
+        if (opts.dryrun) {
+            for (size_t i = 0; i < cfiles.size(); i++) compile(i);
+        } else {
+            ProgressStep step(cat("compiling ", cfiles.size(), " C units"));
+            atomic<size_t> next { 0 };
+            auto workers = min(cfiles.size(), (size_t)max(1u, thread::hardware_concurrency()));
+            vector<jthread> jobs;
+            for (size_t i = 0; i < workers; i++) jobs.emplace_back([&] {
+                for (;;) {
+                    auto j = next.fetch_add(1);
+                    if (j >= cfiles.size()) break;
+                    compile(j);
+                }
+            });
+            for (auto &job : jobs) job.join();
+        }
+        for (auto &error : errors) if (error) rethrow_exception(error);
+        if (std::find(ok.begin(), ok.end(), (char)0) != ok.end()) return 1;
+        objects.insert(objects.begin(), unitobjects.begin(), unitobjects.end());
+        src.clear();
+    }
+    if (!b.Link(src, objects, nativersps, exe, builddir, cat(builddir, "/cc.log"))) return 1;
     if (!opts.dryrun) fprintf(msgs, "built %s\n", exe.c_str());
     return 0;
 }

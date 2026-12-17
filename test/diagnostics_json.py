@@ -11,6 +11,7 @@ function's kept checks are several errors at once, and an error with no
 place in the program is reported as its text alone."""
 import json
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -81,6 +82,45 @@ def check_diagnostics_json(exe, base):
                 diags[0]["endCol"] == diags[0]["col"] + 1 and diags[0]["endLine"] == 2,
                 "lexer error at its caret", err + "\n" + json.dumps(diags))
 
+        # A wrapper's appended choice can override the default it prepended.
+        def check_mode(*modes):
+            flags = [arg for mode in modes for arg in ("--diagnostics", mode)]
+            return tc.run_capture([exe, "check", *flags, "lexer.goose"], cwd=root)
+
+        for first, last in (("json", "text"), ("text", "json")):
+            want = check_mode(last)
+            got = check_mode(first, last)
+            require(want[0] != 0 and got == want,
+                    f"--diagnostics {first} --diagnostics {last} should match {last} alone",
+                    f"got {got!r}\nexpected {want!r}")
+
+        # A carriage return ends a line only before a line feed: a lone one is
+        # one error at it, which ends the scan, and CRLF reads as LF.
+        diags, err = both("cr.goose", "//\rfn main() {}\r")
+        require(len(diags) == 1 and diags[0]["line"] == 1 and diags[0]["col"] == 3 and
+                "carriage return" in diags[0]["message"], "a lone CR",
+                err + "\n" + json.dumps(diags))
+        diags, err = both("crlf.goose", "// doc\r\nfn main() {}\r\n")
+        require(diags == [], "CRLF line endings", err)
+
+        # A lone CR in a nested block comment must stop the lexer, and one
+        # inside a function must not cause a second, spurious EOF diagnostic.
+        for name, source, line, col in (
+            ("cr_block_comment.goose", "/* outer /* nested */\r */\nfn main() {}\n", 1, 22),
+            ("cr_inside_body.goose", "fn main() {\r\n    print(1);\r    print(2);\r}\n", 2, 14),
+            ("cr_string.goose", 'fn main() { let s = "a\rb"; }\n', 1, 23),
+            ("cr_char.goose", "fn main() { let c = '\r'; }\n", 1, 22),
+            ("cr_raw_open.goose", 'fn main() { let s = """ \r \n"""; }\n', 1, 25),
+            ("cr_raw_single.goose", 'fn main() { let s = """a\rb"""; }\n', 1, 25),
+            ("cr_raw_multi.goose", 'fn main() {\n    let s = """\n        a\rb\n        """;\n}\n', 3, 10),
+        ):
+            diags, err = both(name, source)
+            require(len(diags) == 1 and diags[0]["severity"] == "error" and
+                    "carriage return" in diags[0]["message"] and
+                    (diags[0]["line"], diags[0]["col"]) == (line, col) and
+                    (diags[0]["endLine"], diags[0]["endCol"]) == (line, col + 1),
+                    f"{name}: one diagnostic at the lone CR", err + "\n" + json.dumps(diags))
+
         # The errors after a """ string the lexer rejected, which the parse
         # skips past, at their own lines: a line short of the margin, text
         # before the closing quotes, and text after the opening ones.
@@ -101,6 +141,23 @@ def check_diagnostics_json(exe, base):
         diags, err = both("rawstr.goose", raw)
         require([d["line"] for d in diags] == [4, 6, 9, 10, 11, 13],
                 "the lines of the errors after a rejected \"\"\" string", err)
+
+        # A NUL byte is an error at it rather than the end of the text, and
+        # the parse goes on past it. Not nul.goose: NUL is a device name on
+        # Windows, whatever the extension.
+        diags, err = both("nul_byte.goose", "fn main() {}\0\nfn f() { let x: i64 = ; }\n")
+        require([d["line"] for d in diags] == [1, 2] and
+                diags[0]["message"] == "NUL character in source" and diags[0]["col"] == 13,
+                "a NUL byte", err + "\n" + json.dumps(diags))
+        for name, source, lines, col in (
+            ("nul_in_string.goose", 'fn main() {\n    let s = "a\0b";\n}\nfn f() { let x: i64 = ; }\n', [2, 4], 15),
+            ("nul_in_raw.goose", 'fn main() {\n    let s = """\n        a\0b\n        """;\n    let x: i64 = ;\n}\n', [3, 5], 10),
+            ("nul_in_comment.goose", "fn main() {}\n/* outer\n   /* inner \0 */ end */\nfn f() { let x: i64 = ; }\n", [3, 4], 13),
+        ):
+            diags, err = both(name, source)
+            require([d["line"] for d in diags] == lines and
+                    diags[0]["message"] == "NUL character in source" and diags[0]["col"] == col,
+                    f"{name}: NUL recovery", err + "\n" + json.dumps(diags))
 
         # A typecheck error, over the node it is at, reached through a call:
         # the chain's entries are at the calls that made the instantiations.
@@ -187,6 +244,23 @@ def check_diagnostics_json(exe, base):
                 diags[0]["message"].startswith("cannot open file") and
                 diags[0]["text"] == diags[0]["message"],
                 "an error with no place", err + "\n" + json.dumps(diags))
+
+        # Source bytes that are no UTF-8 (U+D800's encoding): the message names
+        # the byte, and the source line has U+FFFD for each, so stdout is
+        # strict UTF-8 still.
+        (root / "utf8.goose").write_bytes(b"\xed\xa0\x80\n")
+        diags, err = both("utf8.goose")
+        raw = subprocess.run([str(exe), "check", "--diagnostics", "json", "utf8.goose"], cwd=root,
+                             capture_output=True).stdout
+        try:
+            strict = json.loads(raw.decode("utf-8"))
+        except ValueError as e:
+            strict = None
+            require(False, f"invalid UTF-8 source: stdout is not UTF-8 JSON ({e})", repr(raw))
+        require(strict == diags and len(diags) == 1 and
+                diags[0]["message"] == "illegal character: byte 237" and
+                diags[0]["text"].splitlines()[1] == "\ufffd" * 3,
+                "invalid UTF-8 source", repr(raw))
 
         code, out, err = tc.run_capture([exe, "check", "--diagnostics", "yaml", "ok.goose"],
                                         cwd=root)

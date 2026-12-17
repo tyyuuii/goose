@@ -3,7 +3,7 @@
 Status: implemented. V1 supports the four sources below in statement lists,
 constructor initializer lists, and `match` arm lists. `const if`, which
 selects fragments in those same lists on compile-time predicates, is
-section 11.
+section 11, and `const assert`, which requires one, section 11.7.
 
 This design replaces a family of compiler-provided field visitors with one
 expansion construct inside ordinary Goose functions. The compiler supplies a
@@ -22,7 +22,7 @@ V1 has exactly four expansion sources:
 
 | Source | Bindings | Meaning |
 |---|---|---|
-| `fields<T>` | `<N, A>` | Each direct field's name and accessor, in declaration order |
+| `fields<T>` | `<N, A>` or `<N, A, U>` | Each direct field's name, accessor and optionally read type, in declaration order |
 | `variants<E>` | `<N, V>` | Each variant's name and the variant, in declaration order |
 | `types<T1, T2, ...>` | `<U>` | An explicit sequence of types |
 | `[c1, c2, ...]` | `<C>` | An explicit sequence of constants |
@@ -96,10 +96,8 @@ validated against section 3.3 during specialization. The enclosing list
 determines the grammar of `fragments`; the compiler does not guess the
 fragment category from the body after parsing it.
 
-The binding count is exact: two for `fields` and `variants`, one for either
-explicit list.
-V1 has no third field-type binding, index binding, binding annotations, or
-optional outputs. A binding may go unused. The source is resolved
+`fields` takes two or three bindings, `variants` takes two and either explicit
+list takes one. A binding may go unused. The source is resolved
 before its own binders enter scope; enclosing expansion bindings remain
 available to it.
 
@@ -114,7 +112,8 @@ does not change the field sequence. References, arrays, slices, and ADTs are
 not implicitly unwrapped or traversed: `fields` of an ADT is an error, and its
 variants are reached through `variants<E>` (section 3.4).
 
-Fields are visited once each, in declaration order. Padding is omitted. An
+Fields are visited once each, in declaration order. Padding is omitted, and so
+is the state a coroutine's frame keeps for itself, which no program names. An
 empty struct produces zero entries. Nested structs, arrays, and references
 remain single fields; there is no automatic recursive traversal.
 
@@ -125,6 +124,11 @@ For each entry:
   literal is a valid expression.
 * `A` identifies the field declaration in its concrete owning struct
   instantiation. It is neither a string nor a runtime value.
+* The optional `U` is a type binding as in section 3.2. It is the type a
+  field read yields after generic substitution and before contextual
+  conversions: `varint` reads as `i64`, a relative reference as an ordinary
+  reference. A resizable array keeps its array type. Using `U` neither
+  requires a default value nor makes a copy of the field.
 
 The accessor has two substitution positions in v1:
 
@@ -579,10 +583,9 @@ includes:
 
 ## 10. Future work, explicitly outside v1
 
-* **Declared field types.** A possible third binding is `<N, A, U>`. V1
-  accepts only `<N, A>`. A later design must distinguish storage type from
-  read-value type: a `varint` field is declared `varint` but reads as `i64`,
-  and not every storage type is legal as an ordinary function result.
+* **Field storage types.** The third binding in section 3.1 gives the
+  read type, not the storage representation. It does not expose the width
+  of a relative reference, for example.
 * **Constant integer ranges.** Reuse half-open `lo..hi` syntax with constant
   bounds if adopted. V1 supports explicit constant lists only.
 * **`const if` or filtering.** Designed in section 11: a set of compile-time
@@ -761,6 +764,14 @@ concrete types: aliases resolve, generic instantiations compare by their
 arguments, array sizes by their value, `const` qualification counts, and a
 reference type differs from its pointee. A variants binding `V` is a type, so
 `same<V, Shape.Dot>` selects a variant, as `N == "Dot"` does by name.
+
+**`holds_linear<T>`** takes one type, resolved as `same`'s are and required to
+be concrete. It is `true` when a value of the type carries an obligation or
+has a part that does, in the sense of
+[ownership.md](ownership.md#10-implementation-status): a `linear` type, a
+struct with a linear field, an array of either. It is what a library needs to
+keep an operation that copies an element, or reuses its storage, away from
+elements that hold linear values, and was added for the pools' plain operations.
 
 Queries are boolean constants, so they compose with the connectives and may
 even be compared with `==`, though there is no reason to.
@@ -942,19 +953,13 @@ Regression fixtures follow section 9's layout as `test/typing/const_if_*.goose`,
 
 ### 11.6 Considered for v1 and left out
 
-* **The field's type.** A predicate `has_type<A, T>` would answer whether
-  the field's declared type is `T`. It was dropped to avoid deciding, in a
-  throwaway form, the storage-versus-read-type question section 10 raises
-  for a third binding `<N, A, U>`: a `varint` field is declared `varint`
-  and reads as `i64`. Once `U` exists, `same<U, i64>` covers fields, and a
-  v1 `has_type` that had picked one answer could disagree with it. Until
-  then, per-type behavior of a field's value is written as overloads, as
-  Honk writes it today.
+* **The field's type.** Instead of a dedicated `has_type<A, T>` predicate,
+  use `same<U, T>` with the optional read type from section 3.1. This does
+  not test the field's storage type (section 10).
 * **Type kind predicates.** `is_struct<T>`, `is_adt<T>`, `is_array<T>`,
   `is_integer<T>` and the like. Overloading already dispatches on kind at
-  runtime, and without a field-type binding a kind predicate cannot drive
-  `fields<U>` recursion, which is where it would earn its place. A concrete
-  need should fix the set.
+  runtime. A kind predicate could select which fields to recurse into
+  with `fields<U>`. A concrete need should fix the set.
 * **A value form.** `let x = const if C { a } else { b };` is cheap, since
   the chosen block is already an expression and no branch joining is needed,
   but it needs an expression-position parse, the tail rule above and a
@@ -967,7 +972,36 @@ Regression fixtures follow section 9's layout as `test/typing/const_if_*.goose`,
   can set a runtime flag the same way.
 * **The default's value.** Defaults may contain runtime work and are not
   executed during expansion (section 10); `T { .. }` is the way to the value.
-* **A compile-time assertion.** `const assert c;` with this condition
-  language is a natural sibling and a separate small addition.
 * **Top-level selection.** Conditional declarations need the separate design
   section 10 already requires for top-level `const for`.
+
+### 11.7 `const assert`
+
+```goose
+fn free<T>(pool: slot_pool<T>&, i: i64) {
+    const assert !holds_linear<T>, "slot_pool.free: an element that holds linear values is given up with release";
+    ...
+}
+```
+
+`const assert c, "message";` is a statement. Its condition is one section
+11.2 describes, queries included, evaluated in each specialization of the
+function it is written in. Where it is true the statement is nothing; where
+it is false the compile fails with the message, which is a string literal.
+The error is an ordinary one raised inside a specialization, so it carries
+the instantiation trace, and one in the standard library is reported at the
+user's call, as every error there is.
+
+It is the sibling section 11.6 anticipated, added when the pools needed it:
+a library function that must not be instantiated for some types had only
+ways to fail obscurely, deep in its body. A `const if` whose branch cannot
+compile says the same less clearly and with the wrong message.
+
+* It is a statement of a function body only, the one list a requirement on a
+  specialization belongs in.
+* `assert` is contextual after `const`. `const assert = 1;` and
+  `const assert: i64 = 1;` still declare a constant of that name.
+* The message is not optional: the condition language is too small for a
+  failed condition to explain itself.
+* A parsed-only node: the checker replaces it by an empty block, as it
+  replaces a `const if` by the branch chosen, so no later pass sees one.

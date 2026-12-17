@@ -20,11 +20,10 @@
 
 </details>
 
-One executable, `goose`, is the compiler, the in-process runner, the build
-tool, the package fetcher, the formatter and the language server. This page
-describes all of it. `goose help` prints a summary, and `goose help
-<command>` the options of one command. How a program uses libraries, and how
-to make one, is in [packages.md](packages.md).
+The `goose` executable combines the compiler, in-process runner, build tool,
+package fetcher, formatter, and language server. Run `goose help` for a
+summary, or `goose help <command>` for a command's options. See
+[packages.md](packages.md) for using and creating libraries.
 
 ## 1. Commands
 
@@ -38,6 +37,7 @@ goose file.goose [options] [-- program args...]
 | `goose run file.goose` | Compile the program and run it in this process ([§2](#2-running-a-program)). `goose file.goose` is the same. |
 | `goose build file.goose` | Build an executable, or with `--shared` a shared library, using a C compiler on this machine ([§3](#3-building-an-executable)). |
 | `goose check file.goose` | Parse and typecheck the program, and write and run nothing ([§4](#4-checking-a-program)). |
+| `goose doc file.goose [qualified-name]` | List signatures or read a declaration and its documentation ([§4.1](#41-browsing-a-library)). |
 | `goose fetch file.goose` | Fetch the packages the program declares ([§7](#7-packages)). |
 | `goose format file.goose\|dir...` | Rewrite files in the standard layout ([§9](#9-formatting)). |
 | `goose toolchain` | Report the C compiler, cmake and git found, and `GOOSE_HOME` ([§11](#11-toolchain-version-help-and-completion)). |
@@ -52,9 +52,9 @@ with no dot or slash in it, which is neither a command nor an existing
 file, is taken as a mistyped command: `goose biuld x.goose` suggests
 `build` and does nothing.
 
-Options may come before or after the file, in any order. Each command takes
-one program, its *root file*: the file that holds `main` and declares the
-program's packages. Everything after `--` belongs to the program being run.
+Options may come before or after the file, in any order. Give a program's
+*root file*: the file that holds `main` and declares its packages. For `doc`,
+a library file will do. Everything after `--` belongs to the program being run.
 `--help` or `-h` anywhere before a `--` prints the help on the command given,
 and `goose --version` is `goose version`.
 
@@ -107,13 +107,12 @@ What a run cannot do, a build can:
   executable's ([stdlib.md](stdlib.md#os)). Relative paths are relative to
   the working directory either way.
 
-A program whose packages have C of their own still runs this way. Packages
-compiled into `goose` (`goose toolchain` lists them) need nothing more. The
-C of any other package, and the program's own C named in its sidecar
-([packages.md](packages.md#3-a-program-with-c-of-its-own)), is built into
-a shared library with a C compiler on the machine, once, and loaded into
-the run. `--cc` picks that compiler as it does for a build, and `-v` prints
-the commands that build it.
+A program that depends on packages with C code still runs this way. Packages
+compiled into `goose` (`goose toolchain` lists them) need nothing extra. Any
+other package's C code, along with custom C listed in the program's sidecar
+([packages.md](packages.md#3-a-program-with-c-of-its-own)), is compiled once
+into a shared library and loaded into the run. `--cc` picks that compiler just
+as it does for a build, and `-v` prints the build commands.
 
 `goose run` takes the options in [§5](#5-options-for-run-build-and-check).
 It takes no `-o`: the flag form `goose -o out.c` writes C instead
@@ -125,6 +124,7 @@ It takes no `-o`: the flag form `goose -o out.c` writes C instead
 goose build hello.goose && ./hello
 goose build -o out/hello hello.goose     # the executable elsewhere
 goose build --debug hello.goose          # checked, with debug information
+goose build -g hello.goose               # checked, for stepping it in a debugger
 goose build --dry-run hello.goose        # print the commands and run none
 goose build --shared hello.goose         # libhello.so/.dylib, or hello.dll
 ```
@@ -135,6 +135,12 @@ the program uses. The executable goes beside the root file, named after it
 (`hello`, or `hello.exe` on Windows), unless `-o` or the sidecar's
 `output = "name";` names it. The build prints `built <executable>` when it
 is done.
+
+On Linux, a shared library's soname is its output file's basename. A C host
+linked to the library by path records that name. Set the host's rpath (for
+example, `-Wl,-rpath,'$ORIGIN'` for a library beside the host) or arrange the
+loader's search path, so the host can find it after a change of working
+directory or after moving both files together.
 
 The C compiler is the first of these that names one:
 
@@ -161,9 +167,11 @@ beyond those in [§5](#5-options-for-run-build-and-check):
 |---|---|
 | `-o exe` | Where the executable goes. Its directory is made if needed. |
 | `--debug` | Turn on the overflow, range and tag checks (`GS_DEBUG=1`), and build the C without optimization and with debug information (`/Od /Zi`, or `-O0 -g`), for a debugger. |
+| `-g`, `--debug-info` | `--debug`, and the C built for stepping the Goose source in a debugger: `#line` directives, so a debugger shows, steps and stops on the Goose source, one breakpoint location to a line; a `<stem>.debug.json` beside the C, which gives a debugger's Goose support the Goose names, types and scopes of functions and locals and the fields and variants of their types; and, unless an `-O` says otherwise, no inlining (`-O0`), so every function keeps a frame of its own. [Debugging](debugger.md) has how to use it. |
 | `--cc name\|path` | The C compiler, as above. |
 | `--standalone` | Compile the runtime into the program, rather than linking the runtime object built once per C compiler. |
-| `--shared` | Build a self-contained shared library (`lib<stem>.so`, `lib<stem>.dylib` or `<stem>.dll`) instead of an executable. The library has no C `main`; `goose_init`, `goose_exit` and the program's `export fn` symbols are its host API ([reference §24](reference.md#24-calling-c-and-being-called-from-c)). This implies `--standalone`; `--header out.h` ([§8](#8-writing-the-c-yourself)) writes the host's header too. |
+| `--split N` | Compile up to N (1–32) generated C units in parallel before linking, using the selected native C compiler (`--cc`). `1` is the ordinary single-file build. Not supported with `--standalone`, `--shared`, `--include`, or sidecar `c_headers`. Use this for large builds; the actual count is limited by available logical CPUs and emitted function groups. Cross-unit C inlining may be reduced, so measure executable performance as well as build time. With `--stats`, an explicit `--split` also reports Goose and native build phase times. The default stays one unit. |
+| `--shared` | Build a self-contained shared library (`lib<stem>.so`, `lib<stem>.dylib` or `<stem>.dll`) instead of an executable. The library has no C `main`; `goose_init`, `goose_exit` and the program's `export fn` symbols are its host API ([reference §24](reference.md#24-calling-c-and-being-called-from-c)). This implies `--standalone`; `--header out.h` ([§8](#8-writing-the-c-yourself)) writes the host's header too. On macOS the library's install name is `@rpath/` and its file name, so a host linked with `-Wl,-rpath,@executable_path` finds it beside itself. |
 | `-v` | Print each command the build runs, and what it prints. |
 | `--dry-run` | Print the commands the build would run, with their paths, and run none of them. A Makefile or CMake project can take them from here. |
 
@@ -171,8 +179,8 @@ Everything a build makes along the way goes under `GOOSE_HOME`. The program's
 C, objects and logs go in `build/prog/<name>-<hash>/`, one directory per
 root file. The runtime object is compiled the first time a C compiler is
 used, once per compiler and per release or debug configuration, into
-`build/runtime/`. When a compile or link fails, the error shows the command
-and what it printed, and says where the log is.
+`build/runtime/`. When a compile or link fails, the error shows the command, its output, and the
+path to the log file.
 
 ## 4. Checking a program
 
@@ -188,6 +196,48 @@ and exit code 1 when it is not. It takes the options in
 editor or another tool the errors as data ([§6](#6-what-goose-prints)), and
 with `--stacks` a check also reports the program's data stacks.
 
+### 4.1. Browsing a library
+
+From the source tree, try:
+
+```bash
+goose doc stdlib/binary.goose
+goose doc stdlib/binary.goose binary::read_bytes
+goose doc stdlib/binary.goose binary::Reader
+```
+
+The first lists the declarations in that file alone, in source order,
+whether documented or not. The second shows both overloads, the one that
+takes a slice and offset and the one that takes a `Reader&`, each with its
+file, line and any documentation comments. The third shows the fields of
+`Reader`. An enum's entry includes its variants and their fields.
+
+A lookup searches the file **and its imports**. Give the exact declared
+name, including the namespace, not a file's alias for it. For example,
+if `app.goose` imports `binary`, `goose doc app.goose binary::Reader`
+also works. An unqualified name matches only the global namespace.
+
+When you know a module name rather than its file, `doc` resolves it as an
+import. This works from anywhere the module can be imported:
+
+```bash
+goose doc binary
+goose doc std each_chunk
+goose doc vec dot
+```
+
+The module's declarations are listed by default. A short name with a module
+matches declarations by their final name, including overloads in namespaces.
+`--stdlib` selects the standard library as it does for other commands.
+
+Like `--dump-docs`, `doc` stops after parsing: it needs no `main` and
+neither typechecks nor runs the code. As in an editor's hover, signatures
+omit initializers and inferred types, and `= ...` stands for a default value.
+As with `goose check`, `--stdlib dir` selects the standard library and
+`--color` controls diagnostics.
+The imports must already be available locally: `doc` implies `--offline`.
+Use `goose fetch` first for a package not yet in the cache.
+
 ## 5. Options for run, build and check
 
 These options have the same meaning for `goose run`, `goose build`,
@@ -195,8 +245,9 @@ These options have the same meaning for `goose run`, `goose build`,
 
 | Option | What it does |
 |---|---|
-| `-O0`, `-O1`, `-O2` | How much the Goose compiler inlines: nothing, a little, or the most (the default). Constant folding and propagation run at every level, and a build's C compiler optimizes at every level. |
+| `-O0`, `-O1`, `-O2` | How much the Goose compiler inlines: nothing, a little, or the most (the default; `-O0` with `-g`). Constant folding and propagation run at every level, and a build's C compiler optimizes at every level. |
 | `--debug` | Turn on the overflow checks, the range checks of `as` casts and the tag checks (`GS_DEBUG=1`). Each failure names its source line, and an overflow or a cast names the values involved. A build also gets debug information ([§3](#3-building-an-executable)). |
+| `-g`, `--debug-info` | `--debug`, and a program built for a debugger ([§3](#3-building-an-executable)). Under `goose run`, a failure or a crash also prints the Goose functions that led to it, innermost first, each with its line; a crash then exits with 255. |
 | `-D NAME[=VALUE]` | Define a C macro in the generated program, as `-DNAME[=VALUE]` does too. The define is written into the C itself, so a run and a build see the same source. The value is 1 when none is given. |
 | `--stack-reserve size` | The address space reserved for each data stack, from 64K up to 256T with a `K`, `M`, `G` or `T` suffix. The default is 2G. The address space is committed as it is used, so a large reservation costs nothing until it is used. |
 | `--stacks` | Report how many data stacks the program and each of its workers use, what that adds up to, and the cap it puts on `hardware_threads()`. |
@@ -219,6 +270,7 @@ The `-D` macros that the runtime reads, which configure a program:
 | `GS_DEBUG` | 0 | 1 is what `--debug` sets: the overflow, range and tag checks. |
 | `GS_STACK_STATS` | 0 | 1 makes each thread program report its data stack use on stderr as it ends. |
 | `GS_STACK_RESERVE` | 2 GB | The address space reserved per data stack, which `--stack-reserve` sets. |
+| `GS_THREAD_STACK` | 8 MB | The native stack each worker thread reserves, where the system's default is less (512 KB on macOS, 1 MB on Windows). |
 | `GS_STACK_GAP` | 1 MB | The unmapped gap after each data stack, which makes runaway growth abort. |
 | `GS_STACK_BUDGET` | 32 TB | The address space all thread programs together are meant to take; `hardware_threads()` is capped at what it has room for. |
 | `GS_MAX_STACKS` | 1024 | The most data stacks one thread program may use. A program that needs more fails to compile. |
@@ -258,6 +310,7 @@ command), or `TERM` is `dumb`, there is no live line, only the one-line
 notes. `GOOSE_PROGRESS=plain` or `GOOSE_PROGRESS=live` overrides that
 choice, and `-v` and `--dry-run` always use plain output.
 
+If `--diagnostics` is given more than once, the last value wins.
 `--diagnostics json` prints the errors and warnings on stdout as a JSON
 array, after anything a run's program printed. What `goose` itself would
 have printed on stdout, the `--stats` lines and a build's `built` line,
@@ -299,18 +352,16 @@ pinned to a commit is never fetched again. One pinned to a tag or a branch
 is fetched again only with `--update`, which every command that compiles
 also takes. The language server never fetches anything.
 
-When a tool that is needed is missing, the error names it: git to fetch,
-cmake for a package built with CMake, and a C compiler for any C code. A
-program that has no C of its own and uses no package with C needs none of
-them. Deleting `GOOSE_HOME` loses nothing that a build cannot recreate
-([packages.md](packages.md#5-the-cache) shows what is in it).
+When a required tool is missing, the error reports which one (`git` to fetch,
+`cmake` for CMake packages, or a C compiler for native code). A pure Goose
+program needs none of them. Deleting `GOOSE_HOME` only clears cached artifacts
+that a build will recreate ([packages.md](packages.md#5-the-cache)).
 
 ## 8. Writing the C yourself
 
-`goose build` covers most needs, and `goose build --dry-run` shows the
-commands it runs. To build the C in a build system of your own, or to link
-a Goose program into a C or C++ host, give the compiler an output file
-instead of a command:
+`goose build` handles most cases, and `goose build --dry-run` shows the
+commands it runs. To compile the C in your own build system, or to link a
+Goose program into a C or C++ host, pass an output file instead of a command:
 
 ```bash
 goose -o tour.c tour.goose                    # the program's C
@@ -327,8 +378,8 @@ program in-process as `goose run` would. The C holds the program and the part
 of the runtime that is inlined into it. The rest of the runtime (the OS
 layer, the reservation of data stacks, threads and printing) is the C that
 `--emit-runtime` writes, which is compiled once and linked with every
-program. It takes no `-D` of its own, since a program hands the runtime its
-configuration as it starts. Build it with the same C compiler and flags as
+program. It needs no `-D` flags itself, since each program passes its configuration to
+the runtime at startup. Build it with the same C compiler and flags as
 the programs. A program from another version of the compiler fails to link
 against it (`goose version` prints the runtime's hash, which must match).
 
@@ -381,6 +432,15 @@ exit status is 0 when every file is formatted (or now is), 1 when `--check`
 found one that is not, and 2 when a file does not parse or cannot be read or
 written, or an option is wrong. [editors.md](editors.md#formatting) shows how
 to format on save.
+
+To check only changed Goose files from the repository root:
+
+```bash
+git diff --name-only -z --diff-filter=ACMR HEAD -- '*.goose' | xargs -0 -r goose format --check
+```
+
+`-z` preserves names containing spaces or other characters, and `-r` makes
+an empty changed-file list a no-op.
 
 ## 10. The language server
 
@@ -479,6 +539,7 @@ own C, the libraries it links and the executable's name
 |---|---|
 | `run` | The program's: 0 when `main` returns, the code it passes to `exit`, and 1 when it aborts. 1 when it does not compile. |
 | `build`, `check`, `fetch`, `-o` | 0 on success, 1 on an error in the program, a failed C compile or a failed fetch. |
+| `doc` | 0 on success, 1 on a parse error, a missing import or a name not found. |
 | `format` | 0 when every file is formatted, 1 when `--check` found one that is not, 2 on a file that does not parse or a wrong option. |
 | `toolchain` | 1 when there is no C compiler. |
 | any | 1 on a wrong option, a mistyped command, or a missing file. |
@@ -500,6 +561,7 @@ These look into what the compiler does, and serve its test suite
 | `--multi-test file...` | Compile each file as a run of its own would, and end what each printed with a line on stdout and stderr: `==== goose --multi-test: exit <code> <file>`. A `%` in `-o` stands for each file's name. |
 | `--bce-test` | Verify the `// bce:elide` and `// bce:keep` annotations in the source. |
 | `--unsafe-no-rf-check` | Leave out the checks after calls that a `return ... from` can pass through. This is unsound, and is only for measuring what they cost. |
+| `--no-copy-elision` | Copy every argument and result of a fixed struct over 256 bytes, where the generated C would otherwise share the caller's storage. A program prints the same either way; the test suite compares the two. |
 | `--gen-runtime-header` | Regenerate `src/runtime_inline.h` from `src/runtime/` (`GOOSE_RUNTIME` names that directory if it is not found). |
 | `--compile-shader file` | Print what a shader compiles to, without a program around it; `--shader-source msl` or `hlsl` prints that source as well. |
 

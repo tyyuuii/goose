@@ -73,7 +73,7 @@ single translation unit, included in the order the driver lists them.
 | Typecheck | `typecheck*.h` (`TypeCheckProgram`) | the `Ast` | one `FnSpec` per specialization with a cloned, annotated body; `StructInst`/`EnumInst`; `VarDef`s; the store record; every diagnostic of §3--§11; the shader blobs `embed_shader` compiles (`gfx.h`, `shaderc.c`) |
 | Optimize | `optimize.h`, `optimize_basecase.h`, `optimize_tre.h`, `optimize_loops.h`, `optimize_reassoc.h` (`Optimizer`) | live specializations | bodies rewritten in place (inlined, folded, loops), liveness and use counts, loop shapes (`ForLoop::stripk`, `sumred`, `While::countdown`) |
 | BCE | `bce.h` (`BCE::RunAll`) | live specializations | `Index::nobc`, `SliceExpr::nobc`, `Call::nobc` (a `pop`), `ForLoop::fixedlen` and `lenbound`, per-loop `hoistrefs` and `hoistfields` |
-| Codegen | `codegen*.h` (`CodeGen`) | live specializations, globals | one C file, with `src/runtime/` (or the part of it that a program's unit holds) around it |
+| Codegen | `codegen*.h` (`CodeGen`) | live specializations, globals | one C file, with `src/runtime/` (or the part of it that a program's unit holds) around it, and one C function for each group of specializations whose C is the same (§6.15) |
 | JIT | `jit.h` | the C text | the program run in-process through libtcc, when no `-o` was given |
 
 The passes are virtual methods on `Node` (`ast.h`): `Dump`, `Clone1`,
@@ -104,9 +104,12 @@ run has TinyCC compile the C on such a thread as well (`CompileJit` in
 `jit.h`), since TinyCC's parser recurses as deep as the C nests, and starts
 the program back on the main thread (`RunJit`), because macOS only lets a
 window be created on the main thread. On Windows and macOS the link also
-reserves 64 MB for the main thread's stack (`CMakeLists.txt`). On Linux the
-main thread has the stack limit the process started with (`ulimit -s`),
-which nothing in the executable sets.
+reserves 64 MB for the main thread's stack (`CMakeLists.txt`). On Linux
+nothing in the link sets it. An executable—goose, or a program `goose build`
+writes—raises the soft RLIMIT_STACK to that same 64 MB at process start
+(`gs_raise_main_stack`), when the hard limit allows it and the limit is not
+already higher, and the runtime reads the overflow guard's stack bounds after
+that. A C host using a `--shared` library does not raise its limit.
 
 **Verbs** (`Main` in `main.cpp`):
 
@@ -148,7 +151,9 @@ through a generated wrapper project (`BuildCMakePart`). The wrapper has the
 JIT library as a shared target linked to the package's own target, and a
 probe executable whose link line, read from CMake's file API reply
 (`json.h`, `CMakeLinkClosure`), is the package's link closure; that link
-line is written as the package's response file. Processes that build the
+line is written as the package's response file. The configure command
+also defines `GOOSE_EXECUTABLE`, the running compiler's path, for a project
+that runs `goose`. Processes that build the
 same native part at the same time take turns on a lock in its directory,
 and the response file and the stamp are each replaced as a whole
 (`BuildNativePart`).
@@ -216,6 +221,7 @@ their whitespace) and parses both (the same `Ast::Dump` and `DumpDocs`).
 | `--bce-test` | verify `// bce:elide` / `// bce:keep` annotations in the sources |
 | `--bce-lines` | print elided/kept counts per source line |
 | `--unsafe-no-rf-check` | omit the `return from` discriminant checks after calls: a measurement aid, unsound |
+| `--no-copy-elision` | give every PtrAbi argument and result a copy of its own: no fresh destinations, hand-overs or lending (`CodeGen::noelide`), the reference `test/copy_elision.py` compares against |
 | `-o out.c`, `--jit`, `--header`, `-D`, `--include`, `--stdlib`, `--` | output file, in-process run, a C API header for the exports (which builds the C without a `main`, for a C host), a define written into the generated C, a user header, the stdlib directory, program arguments |
 | `--<name>-link msvc\|cc` | print the response file of link inputs that a program needs when it uses the blessed package imported as `name` (`gfx`, `audio`, `ui`, `physics`), if that package is compiled into this compiler (`builtin.h`, `BuiltinLinkFile`) |
 | `--multi-test a.goose b.goose ...` | compile each file in turn with the other flags, as a separate process compiling that file would (each file gets its own `Ast` and compile thread, which is all the state a compile has). Each file's output on both streams ends in a line `==== goose --multi-test: exit <code> <file>`. With `-o`, a `%` in the output name stands for each file's name. It runs no programs and writes no dump files. The test runner uses it to batch compiler runs (`docs/testing.md`) |
@@ -857,11 +863,14 @@ own region even when the owner instance is only lifetime-bounded. It permits
 excluding sibling fields without claiming exact owner identity. Joins keep the
 proof only when both alternatives have it, weakening removes it, and reading
 an ordinary reference out of the component loses it. Self-relative reads stay
-within the region. `LiveShrink` carries the same proof across calls; the root
-domain tests cover its join laws. Holders have per-component store records,
-including reference-valued fields, and a whole-owner traversal visits those
-records. An alias of the descriptor must not conceal references stored in its
-components.
+within the region. `LiveShrink` carries the same proof across calls, where an
+exact root at a component has it too. A pair whose live side has it is no
+pair where the array shrunk is exactly another field's, another root type's
+or a variable's that is no root struct (`OutsideRootType`), since a root struct
+is part of no other value. The root domain tests cover its join laws. Holders
+have per-component store records, including reference-valued fields, and a
+whole-owner traversal visits those records. An alias of the descriptor must
+not conceal references stored in its components.
 
 The C backend binds every component through the existing local/global storage
 path and constructs a private descriptor of component references. Fixed fields
@@ -1311,7 +1320,7 @@ anywhere by that agreement, as a branch of an `if` would not be.
 | `a.push(v)`, `a.alloc_ref(v)`, `&a[i]` of an element that is no reference | `a`'s root | `a`'s exactness |
 | `a.alloc_slice(n)`, `a.realloc_slice(s, n)` | `a`'s root | `a`'s exactness |
 | `a[lo..hi]` (`SliceExpr::Check`) | `a`'s root | `a`'s exactness |
-| a call result (`CallResult`) | every root the callee's returns give (`RetRoot::alts`), mapped and then united as branches are (`MergeVals`). The mapping (`RetAltVal`) takes a parameter's class back to the argument's roots at this site (at a back edge, to every argument the class's parameters get), a global or captured local to itself, and null to static data. At a back edge, static data only bounds the result: the key gave a parameter static data, but the back edge may give it other storage | only where they all map to one root exactly |
+| a call result (`CallResult`) | every root the callee's returns give (`RetRoot::alts`), mapped and then united as branches are (`MergeVals`). The mapping (`RetAltVal`) takes a parameter's class back to the argument's roots at this site (at a back edge, to every argument the class's parameters get), a global or captured local to itself, and null to static data | only where they all map to one root exactly |
 | an `if`, `match`, `block` or `loop` value of reference or slice type (`MergeVals`), array branches joined as a slice included (`CheckJoin`) | every one of its branches' roots, an array's where it is stored | only where they all name one root exactly |
 | an array, struct or variant literal, and a call's value result | a temporary (`TempRoot`): anything that views it, instead of being built from it, views a temporary | no |
 | any other `if`, `match`, `block`, `loop` or bare `{ }` value, a function value's call, and a `default<T>()` other than a null reference's or an empty slice's (`TempCopy`); `copy(x)` | a temporary (`TempRoot`), holding what the value it copied held | no; a copy's yes |
@@ -1384,7 +1393,11 @@ what the holder holds, by the deepest root its references point into. So
 the holder's contents (`contentexact`, and the store event that stands for
 them) are exactly that array only where all of the argument's references
 point into one array (`RootArg::heldexact`, part of the key), and never in
-a `recursive fn`, whose back edges reuse the body whatever they pass.
+a `recursive fn`, whose back edges reuse the body whatever the holders they
+pass hold (`KeepsClasses` does not compare it). The contents are recorded
+once the classes are final: a class whose argument lies in a field of an
+owner another parameter refers to is replaced by that field's component
+(`RootArg::ownerparam`).
 
 A reference to a slice is rooted at the slot holding the slice, whether it
 binds a slice lvalue by reference (`RefSliceArgs` gives the argument the
@@ -2275,7 +2288,14 @@ one (`CheckAssign`, or `PointeeAssign` through a reference, with
    lexical parents', and in a function value's body also those of the
    function running it (`ShrinkScanVars`). Every caller's variables are
    judged at its call instead, the first caller's too (**Calls** below),
-   where the rest of its statement is in view;
+   where the rest of its statement is in view.
+
+   The scan also follows a holder's paths for a single view or reference
+   that a store record says came out of it (`StoreEvent::src`), since it may
+   have been taken through one: after `box.s = v.src[..]` in a callee, `box`
+   holds a `u8` view that `v`, with only a `u8[>..]&` field, has no slot for.
+   Wherever paths are followed, one to a root struct leads into the arrays of
+   its fields (`PathToOwner`);
 5. for a global receiver, the other globals are judged once every function
    has been checked (`NoteGlobalShrink` keeps the first shrink of each
    array, with its instantiation chain, for `CheckGlobalShrinks`). A global
@@ -2289,8 +2309,7 @@ one (`CheckAssign`, or `PointeeAssign` through a reference, with
    (`classuses`, which `NoteClassUses` fills at every call, back edges
    included), with a class standing for every argument its calls gave it.
    A root that bounds the storage and names no container it was read out of
-   (static data a back edge returns included, which `RetAltVal` makes
-   inexact) may be any array its pointee fits. A store through a reference
+   may be any array its pointee fits. A store through a reference
    into a global slice variable's slot is both an event on the variable and
    its binding (§3.5);
 6. The shrink is recorded for callers by `NoteShrink`, using `shrinkexternals`
@@ -2448,8 +2467,9 @@ where its name occurs:
   condition, a `match` scrutinee, and a `for` sequence; an else-if has its own
   path for this purpose.
 
-A `for` binding is always live. `MentionsName` follows calls of nested
-functions by name into their bodies. The body of a function value being
+A `for` binding is always live. `MentionsName` follows nested functions by
+name into their bodies, where they are called and where they are passed as a
+static function argument. The body of a function value being
 checked (an `isfunval` frame's own block) counts as a whole for a variable
 declared outside it, since the function running it may call it again. Only
 what is checked in the variable's own frame, or in a frame lexically nested
@@ -2927,6 +2947,11 @@ walks it for anything that may use the array:
   for growth, with `AL_DEFER` going to `growconflicts`). `MayHoldBuilt`
   accepts the location's type, a resizable on its tail path, or, for a
   field path, storage holding its holder by value;
+* a root struct, or a reference to one, whose fields are storage of their
+  own (`OwnsBuilt`): a root that is one of its components names the field
+  under construction, which the identifier's path may read or be apart
+  from. Behind a root that names no storage, a parameter's class or a
+  bound, it may be any field that can be the location;
 * for each call, and each specialization it may run (`spec`, `dispatch`,
   `fmtspecs`), what that callee's body and its callees' bodies name outside
   their own activations (`NamedOutside`, walking the checked bodies with
@@ -2953,7 +2978,26 @@ the body, as a growth of one would be.
 
 ### 3.11 Recursion
 
-A call that reaches a specialization already `inprogress` is a back edge.
+A call that reaches a specialization already `inprogress` is a back edge,
+whatever its arguments' roots are, as long as they keep to what the body takes
+its parameters' classes for (`KeepsClasses`). The entry call's key gives the
+body facts about its arguments: that parameters share a class, that one is
+a field of another's owner (`ownerparam`), that one is static data (class 0),
+writable, no byte view, or leads into no grow-shrink array it does not name.
+A back edge that breaks one of them does not match the specialization, as one
+with other types would not, and so finds or makes one of its own, under
+`MAXNESTEDSPECS`. Types apart, only such facts make a back edge another
+call: arguments in other storage, or of other depths, do not.
+
+A reference or slice parameter that the entry call passed nowhere
+(`RootArg::unknown`: a null, or a result the round does not know yet) has no
+class. Its places are the back edges': `FnRecord::given` gathers where their
+arguments point, and the next round's body binds the parameter to that. This
+holds only for places that mean the same in every activation, a global or the
+class of a parameter that the same back edge passes on; any other breaks the
+key. Such a parameter's roots are not its own, so nothing maps them through
+the argument a call passes for it (`ParamClass`).
+
 `ValidateCycle` requires the reused specialization's function to be
 `recursive`, and every function from it inward on the call path to have
 fully typed parameters. It commits an unknown return type to "returns
@@ -3026,8 +3070,9 @@ statement, so the stores its body made before it was marked are inside
 the cycle too. The cycle's next round checks the body again with the mark
 set (**Rounds** below), and the error names the call that joined the
 function to the cycle (`FnSpec::joinedat`). `ValidatePoolArgs` requires
-every pool-class and pool-named parameter to be passed the same ultimate
-root the entry call passed (`UltimateRoot` follows `classfrom` chains).
+every pool-class and pool-named parameter to be passed the same storage
+the entry call passed (`SameStorage`: one ultimate root, which `UltimateRoot`
+follows `classfrom` chains to, or one field of one owner).
 The cycle store rule is §3.5 rule 4; the optimizer never inlines into a
 cycle member.
 
@@ -3111,7 +3156,8 @@ completion, returns, shrinks, growths, stores and rebinds are not recorded
 yet, so a cycle is checked in rounds until what its members record
 settles. The head (the outermost member on the call path that found the
 cycle) runs the rounds. Each round moves every member's `FnRecord` into
-`FnSpec::prev` and leaves a fresh record in its place. This snapshots only
+`FnSpec::prev` and leaves a fresh record in its place, which keeps only what
+`given` holds so far. This snapshots only
 the return roots and call effects, plus the event range used to replay
 stores; the specialization's identity, parameters, lexical environment and
 annotated body stay in `FnSpec`. Wherever a call applies its callee's
@@ -3149,9 +3195,9 @@ whose specialization is keyed `RootArg::unknown`. A round was checked
 against settled facts, so its errors stand and it is the last round, when
 it:
 
-* changed no member's record (`SameRecord`: normal completion, return
-  roots, shrinks and their balances, growths, stores through classes,
-  pairs, rebinds);
+* changed no member's record (`SameRecord`: the places given to null
+  parameters, normal completion, return roots, shrinks and their balances,
+  growths, stores through classes, pairs, rebinds);
 * broke or bounded no threaded class (`threadbounds` counts the latter);
   and
 * noted no fact about a variable declared outside the cycle's activations
@@ -3170,12 +3216,7 @@ class's parameters, united; an ordinary call, whose classes group the
 arguments as the key's do, takes the first. The result is read-only where
 any return is, and a byte view where any u8 view may be. It is no slot
 read (§3.10), and neither are a holder's contents, since not every return
-is checked yet. A parameter that the key gave static data (class 0) has no
-class root for a record to name. So a back edge that passes it storage of
-its own gets a holder result rooted at the activation itself, which may
-only be passed down (`CallResult`). A reference result is mapped as
-recorded, which parsers that pass a literal key at the entry call rely on
-(`samples/18_json.goose`). What a return records leaves out the container
+is checked yet. What a return records leaves out the container
 the value was read out of (`RootAlt::from`), since the next round's
 activation would treat that container as its own.
 
@@ -3365,8 +3406,9 @@ leftover generics may follow as few as the parameters without a default.
 Each parameter left out has the type that the arguments and explicit type
 arguments give it, so a default decides no type variable and plays no part
 in ranking. `AddParamDefaults` clones each missing default into
-`Call::args` where its argument would be (`firstdefault`, `ndefaults`). It
-checks the default as a written argument is checked: in the discovery
+`Call::args` where its argument would be (`firstdefault`, `ndefaults`).
+It checks the default as a written
+argument is checked: in the discovery
 phase for the specialization's key, where `UnifyArg` must accept it at its
 parameter's type, and against its parameter in phase 2. But it checks the
 default in a frame of its own (`InParamDefault`, the `DefaultScope` a
@@ -3378,6 +3420,10 @@ field default gets):
 * its lookups hide every local of the calling code;
 * its effects and the values live around it are the caller's, as a
   written argument's are.
+
+A `src_file()` or `src_line()` resolved in that frame takes the frame's
+call line, the call that left the argument out
+(`docs/design/call_location.md`).
 
 `DefaultScopeName` rejects a name that the declaration's own scope would
 make a parameter or a type parameter bound to a function value. For a
@@ -3660,15 +3706,16 @@ element that is itself a self-relative reference), and a `resize` fill
 value, literal or not, which is built once and copied into every slot
 added. Varint-width relative references are construction-only.
 
-`NoRelRefTempRead` closes the other way out of a root. A value that is not
-storage and is materialized in a temporary (`TempContents`: a popped
-element, or a control construct's value, which copies its branch's value)
-may be a copy. Unless such a value is `BuiltWhereReceived`, a field or
-element holding self-relative references may not be read out of it
-(`Dot::Check`, `CheckLValue`). Nor may the value be sliced (except as the
-view `==` compares), iterated, bound by a `match` reference binder or
-rendered by `print`/`str`/`format` (`CheckPrintable`). The check is made
-where a path leaves the value itself, so a scalar field of a popped
+`NoRelRefTempRead` checks reads of self-relative links from temporaries.
+A popped element or a control construct's result can hold a copy. Reading
+a link there would measure its offset from the copy's address. The check
+applies to field and element reads (`Dot::Check`, `CheckLValue`), slicing,
+iteration, `match` reference binders, and rendering (`CheckPrintable`).
+It also applies to both operands of `==` and `!=`, including the implicit
+whole slice used to compare different array kinds. A comparison can view
+an array literal built in place. It can also read the first result of
+`from_bytes`, whose links were verified within the decoded array. Copy
+destinations still go through `NoRelRefCopy`. A scalar field of a popped
 element reads as usual.
 
 A value is never relative (`FitsAt` refuses a relative value anywhere but
@@ -3730,12 +3777,9 @@ conversion, and `DivisorKey` and `Speculatable` treat one as the check it
 is.
 
 `checkfree` (spec §7.14) is a parse-time flag on `SFunction`, inherited by
-nested functions. The typechecker's half is the call rule
-(`CheckfreeCallee`), applied at a direct call, to each case of a dispatch
-and each `format` overload a print reaches, and, at a block call, to the
-function the block was written in. All of these are judged against the
-function whose text the call is in (`TextFn`: a block's frame names its
-writer). The bounds-check pass does the rest (§5.11).
+nested functions. The typechecker does nothing else with it: what runs
+inside a `checkfree` function, its callees and blocks included, is judged
+by the bounds-check pass after inlining (§5.11).
 
 ### 3.14 Arithmetic, constants, and the rest
 
@@ -4071,7 +4115,12 @@ presence of aliases (`Snapshot`, `IndexLoc`, `GenSlice`, `Assign::CgStmt`,
   to the elements the path now leads to, at the next index, as the re-read
   length does (`ForLoop::CgStmt`). A sequential cursor walks there from
   the start of those elements, and the start of elements behind a varint
-  length prefix is computed again.
+  length prefix is computed again. A slice of the sequence from the loop's
+  index binder starts at the cursor: `CodeGen::cursors` maps the binder to
+  the cursor's C name for `GenSlice`. The checker allows such a lower bound
+  only in the loop's own body and only over the same path, which the body
+  cannot re-point (`TypeCheck::CheckCursorBound`, spec §3.10), so the
+  cursor is at that element whenever the slice is made.
 * print, str and format render a value where it lies, around its format
   overloads (§3.7). An array's count and elements are read once, when its
   rendering begins. A struct, variant or enum reached through a reference
@@ -4135,6 +4184,62 @@ calls, or a named function it passes as a value, may have been checked
 before the `defer` and be reused there, so what such a callee names is read
 from its record of the variables outside its activation
 (`FnSpec::envreads`), which every call site fills, reused or not.
+
+### 3.17 Coroutines
+
+A `coro fn` (§7.16, `docs/design/coroutines.md`; `typecheck_coro.h`,
+`codegen_coro.h`) is three declarations the parser makes of one
+(`DeclareFrame`): the frame, a struct of the parameters and one hidden
+field (`Field::hidden`); the resume function, which shares the coroutine's
+body and takes the frame by reference and the resume value; and, where
+there are results, a function that reads them out of the frame. The hidden
+field's type is a state struct made per frame instance (`CoroInst`): the
+tag, the results, and a slot for each local the body keeps across a yield.
+
+* **A resume is a call.** `resume(f, x)` resolves to the resume function
+  like any call (`CheckResume`), so the body is checked per call site as a
+  specialization with the frame's roots, and the recursion rule, the store
+  rule and writability apply as they stand. Its body begins with a
+  declaration per parameter reading it out of the frame (`CoroPrologue`).
+* **The layout check.** The slots are found by checking the body once on
+  its own (`SettleFrame`), when something first asks what the state holds
+  (`GetStructInst`), at the start of a statement once the globals are
+  checked (`SettlePending`), or after every root (`FinishFrames`). It runs
+  as a root with every typed global taken as initialized (`LayoutRoot`),
+  and the specializations it makes are kept apart (`SpecsOf`). A statement
+  inside a layout check begins no other: only the frames its own body asks
+  about are laid out inside it, since another coroutine's check, begun
+  there, would find the frame being laid out unfinished and take a call of
+  it for a cycle. A type query is no reason to lay one out either: a
+  frame is fixed-size, so `CanContain` answers no for any other size
+  class without asking its fields, which a shrink in the layout check of
+  a callee asks of every root that holds a frame. So a coroutine may be
+  declared, and its frame first used, before or after the coroutines it
+  calls. A later check of the body
+  gives each kept local the slot the layout check gave the local met at
+  the same point (`CoroSlot`).
+* **A yield** (`CheckYield`, `CheckSuspension`) checks R1, R2, R5 and R8
+  against the scopes and the node path, then builds for each local named
+  after it (`UsedAfter`) an assignment into its slot and a read back
+  (`Yield::kept`) and checks them as statements, which is where a kept
+  reference meets the store rule. A parameter's narrowing ends there, a
+  local's does not. It is an exit of the resume function (`NoteExit`):
+  the caller goes on from the state at the yield.
+* **A call of a coroutine** in a coroutine is replaced by a block that
+  starts the callee's frame in a local, resumes it in a loop and yields
+  what it yields (`CheckCoroCall`, `Call::lowered`), which every later
+  pass walks in place of the call (`RunChildren`).
+* **Code.** The resume function is one C function (`EmitSpec`): the
+  parameters' loads, a switch on the tag written once the yields are known
+  (`CoroEntry`), and at each yield the stores, the tag, the return, a
+  label, and the loads (`GenYield`). Nothing else of the activation may be
+  live at a yield, so a resume function caches no stack top, aliases no
+  reference, keeps no large fixed value on the stack, and a loop that
+  yields hoists nothing and counts in variables of its own (`GenCoroFor`).
+  Bounds-check facts about anything but the kept locals end at a yield
+  (`KillSuspension`). A debug build overwrites the C stack before the call
+  of a resume function (`GS_CORO_SCRIBBLE`), so that a C local read across
+  a yield by mistake is garbage in every run.
 
 ---
 
@@ -5031,13 +5136,24 @@ judged, sets `AsCast::nobc`, and states the completed check's facts.
 **checkfree.** A kept check belongs to the source text it is written in, as
 for `--bce-test`. The source lines that each `checkfree` function spans
 (`CheckfreeSpans`) cover every specialization and every inlined copy of the
-function, and whatever the optimizer restated the check as. A caller's
-argument inlined into the callee's block still belongs to the caller. Each
-kept check on such a line is recorded once, with the reason it was kept
-(`KeptInCheckfree`, `KeptWhy`): a value read out of storage, a `u64`
-variable, a term the domain cannot relate, the lower or the upper bound,
-and, for an index of another array, the length relation an `assert` would
-state. The driver reports them all as errors (`CheckfreeReport`). Under
+function, and whatever the optimizer restated the check as. What else runs
+inside a `checkfree` function is judged by where it runs. `VerifiedSpecs`
+scans the bodies after inlining for the specializations that code inside
+one calls (calls, dispatch cases and the `format` overloads a print reaches,
+not a thread spawn), each with the chain of calls to it (`verified`). Code
+is inside one where the body being judged is verified (`judging`) or an
+`InlineBlock` around it came from a `checkfree` function (`inlined`,
+`ChainOf`); a callee's copy inlined anywhere else is not. An inlined call's
+parameter bindings (`VarDecl::inline_arg`) are the caller's code, so their
+initializers are judged and scanned without the `InlineBlock` they open.
+Each kept check is recorded once per line and reason, with the reason it
+was kept (`KeptInCheckfree`, `KeptWhy`): a value read out of storage, a
+`u64` variable, a term the domain cannot relate, the lower or the upper
+bound, and, for an index of another array, the length relation an `assert`
+would state. Outside a `checkfree` function's own lines the message names
+the chain of calls, and the function whose lines hold the check where that
+is another (a block, or what was inlined; `fnspans`). The driver reports
+them all as errors (`CheckfreeError`). Under
 `--no-bce` nothing is judged, and the driver warns about that where the
 program has a `checkfree` function outside the standard library.
 
@@ -5146,7 +5262,11 @@ Layout details needed for byte/C compatibility (`FixedSize`, `LayoutFields`,
   enum; the enum's union holds the variant's struct by value, and so emits
   the struct first. Every program name carries the `_g` suffix
   (`Sanitize`), and a namespaced name also carries the namespace's length.
-  A type's mangle names its C type, its per-type functions (`gs_eq_<T>`,
+  Locals are named before some declarations they can share a spelling with
+  (a local `d` and `struct d` both spell `d_g`), so a type or global name
+  assigned while a function is emitted avoids that function's locals too
+  (`Unique`, `Unique2`). A type's mangle names its C type, its per-type
+  functions (`gs_eq_<T>`,
   `gs_size_<T>`, ...) and its queue. The mangle writes the type's parts in
   a row, so some pairs of types come out the same (`E<F..>` and `E<F>..`,
   `E<G.B>` and `E<G>.B`, `A<B>` and a struct `A_g_B`). The first type to
@@ -5351,10 +5471,13 @@ hidden argument, and a call in `v.append(f())`, or in `v.push(f())` for a
 variable-size element, builds directly at `v`'s top (`EmitPush`,
 `EmitAppend`). Element-run results (§7.3) exist for variable *array*
 results: `EnsureEr` compiles a second, `_er` twin of the callee that emits
-raw elements plus a count, so that `v.append(f())` is contiguous. A callee
-without a twin (a builtin, a dispatch, a `return from` target) delivers the
-value form, and the receiver slides the length prefix out with one
-`memmove` (`EmitSlidePrefix`). A `T[]` result that ends up in a slot of
+raw elements plus a count, so that `v.append(f())` is contiguous. The twin
+builds a resizable named result in the run itself (`DetectNrvo`), and copies
+a variable-array one into it on return. A callee without a twin (a builtin,
+a dispatch, a `return from` target, or one whose named variable array holds
+self-relative references, which a copy cannot take) delivers the value form,
+and the receiver slides the length prefix out with one `memmove`
+(`EmitSlidePrefix`); an inlined body does the same for such a named result. A `T[]` result that ends up in a slot of
 another length storage is re-prefixed afterwards (`EmitReprefix`). A
 runtime-capacity limited result (`T[..]`) has no run form: `EmitAppend`
 builds its image on the destination stack, then compacts its live elements
@@ -5539,6 +5662,26 @@ follow the value. That entry top is declared where the scope begins, once
 an exit needs it (`ScopeTop0`, `DstTop0`). An exit at statement level emits
 nothing more.
 
+**Abandoned whole assignments** (`Abandoning`, `EmitAbandons`). A whole
+assignment of a resizable puts its stack's top back at the array's base and
+builds the new contents there (§4.4). An exit taken while they are built
+leaves the array empty. While the right-hand side is emitted, the assignment
+registers the array's stack, base and count with the innermost scope
+(`CScope::abandons`), and an exit leaving that scope (`EmitExitRestores`:
+a `return`, `break`, `continue`, a return leaving an inlined body, and a
+propagating `return from`) puts the top back at the base and the count at 0,
+before any defer runs. The normal path emits nothing. The top cannot go back
+where a value was built after the array's partial contents on its stack: the
+exit's own value, or a `return from` value in flight. The array then lies in
+a destination the exit hands that value, a named result say, which the value
+leaves behind (§7.3), so it is left as it is. The stacks such a value may be
+on are the one the exit's value was landed on and, where the exit leaves the
+function, its destinations and the channels of the `return from` targets a
+propagation may be headed for (`gs_fdst_*`). The array's stack is compared
+with each, at run time where it is a reference's; two of the function's own
+stacks are told apart by their index, and none is a destination or a
+channel.
+
 ### 6.6 Calls, dispatch, function values, `return from`
 
 `EmitSpecCall` builds the argument list by the convention above, and flushes
@@ -5627,8 +5770,12 @@ behind the prefix the fixup moves.
 
 A relative load is the field's own address (or, `in pool`, the pool's base
 minus one) plus the stored offset, with a null test only for the optional
-form (`LoadLoc`, `RelOrigin`). A store subtracts the same origin
-(`EmitRelStoreAt`). Into an optional slot, the store tests the value for
+form (`LoadLoc`, `RelTarget`). A store subtracts the same origin
+(`EmitRelStoreAt`). If any frame object's tail holds a self-relative
+reference, `ComputeRelRootMax` selects integer address arithmetic for
+relative stores and loads throughout the program. The slot and target can
+then belong to different C allocations. Other programs use byte-pointer
+arithmetic. Into an optional slot, the store tests the value for
 null unless the value is a plain `T&`: a node of that type, a call declared
 to return one, or a block or `if` all of whose values are one
 (`RelValue`). Into a self-relative optional slot, the store aborts on a
@@ -5654,11 +5801,13 @@ initializer starts as `null` (`DefaultValue`). An identity comparison
 does. A call's value is plain too, since `default<T>()` of a relative
 reference is the null pointer. So where `default<Rel[N]>()` fills its
 temporary's elements with that null pointer, the lvalue store encodes it
-(`Call::CgAny`). The store's range check is emitted only where a root can
-exceed the width: for `in pool` under `#if GS_STACK_RESERVE >= 2^bits`, and
-for self-relative under `#if GS_STACK_RESERVE > 2^(bits-1)` when no
-fixed-size root in the program is wider than the width (`relrootmax`). So a
-`u32` link on the default 2 GB reservation is stored unchecked. A pool's
+(`Call::CgAny`). For an 8-, 16- or 32-bit self-relative store into its
+final slot, the check is guarded by `#if GS_STACK_RESERVE > 2^(bits-1)`
+when the largest fixed root (`relrootmax`) fits that span. A frame object
+with self-relative links sets `relrootmax` to `INT64_MAX`, so these stores
+always check the signed distance before narrowing. A named pool's elements
+share one reservation, so its unsigned offset needs a check only under
+`#if GS_STACK_RESERVE >= 2^bits`. A pool's
 base is loaded once per function into a local (`PoolBase`), and element
 access through a pool global reads that local too. `self` is stored as
 minus the field's own offset (self-relative), or as the value's own pool
@@ -6395,6 +6544,75 @@ costs nothing to check.
   cases are the ones that failed on x86-64 Linux and macOS (above), whose CI
   runs that task.
 
+### 6.15 Identical functions
+
+A function is checked once per specialization (§3.1), and many
+specializations differ in nothing their C shows. A slice rooted at a global
+in one call and at a local in another gives two root classes, so two keys
+and two bodies, whose C is the same but for the names of the
+specializations each calls and the numbers of its long-distance returns
+(§6.6). `MergeSpecs` (`codegen_merge.h`) runs once all the C is written and
+keeps one function of each such group. The checks are unchanged; only the C
+written is.
+
+* **References.** `EmitSpec` records where each function it writes lies in
+  `code` and the names it defines there (`SpecText`: its own, or an
+  element-run twin's, and a `simd` function's versions). A function's
+  references are read from its text: a name that a `SpecText` defines, which
+  `Unique` keeps apart from every local, type and global name, and which is
+  no reference after `.` or `->`, where it would be a member; and a
+  long-distance return's number, in the channels `gs_lret_K_J`,
+  `gs_fdst_K_J` and `gs_fval_K_J` (`FromChannels`) and as what `gs_rf` is
+  compared with or set to (`EmitRfCheck`, `PropagateReturn`). A number
+  stands for its target's function, the one that catches it. Literals and
+  comments hold no references.
+* **Candidates.** Only specializations of one function merge, an
+  element-run twin only with twins, so only a function written more than
+  once is read. Another function's name or number stays in the text, where
+  it matches only itself, and a program with no such function pays for a
+  count. Distinct functions whose C happens to be the same, two empty
+  methods say, stay apart.
+* **Groups.** Two candidates are alike when they are copies of one
+  function, their texts with every reference blanked are the same, and
+  each reference, in order, is to a function of the same group. The groups
+  start as "the same blanked text" and split until nothing splits, as
+  minimizing an automaton does. Starting from "all apart" and joining would
+  never merge two copies of a recursion, each calling itself or its own
+  copy of the other function. A target stands only with targets.
+* **Output.** The first function of a group is kept. In it, and in the rest
+  of the C (calls, thunks, exports, `gs_init_globals`), a reference to any
+  function of a group names the kept one, and a target's number becomes the
+  number of the kept copy of the target. The prototypes of the others go,
+  and so do the channels of a target that is not kept; a merged target's
+  channels must be the same C as the kept one's, as the signatures reading
+  them are, or codegen stops with an internal error.
+* **Renumbering.** Merging changes no control flow: each frame runs the
+  kept copy of what it ran, which is the same C up to references into the
+  same groups. What can change is where a long-distance return to `t`
+  stops. A frame it passes compares `gs_rf` with that frame's own number
+  where the frame is a target too (§6.6), and a frame of another target of
+  `t`'s group would now catch it. There is none: `t`'s group holds only
+  specializations of `t`'s function, and a return to `t` passes none but
+  `t`. For `return ... from`, the innermost call of that function on every
+  path the return takes is `t` itself (`CheckReturn`, `NeedOnPath`, §3.12;
+  a function value's body stands on a path as the specialization calling
+  it). A plain return in a function value's body exits the specialization
+  that wrote the body (`FrameOfSpec`). Another copy of that function
+  between them would have to run the body, so be keyed on it, and would
+  write a body of its own to key the next copy on, without end, which
+  `MAXNESTEDSPECS` refuses (§3.11). Codegen stops with
+  an internal error if a specialization that records `t` in its `needs`
+  shares `t`'s group.
+* **What stays apart.** Copies whose C differs in anything else: a loop
+  that BCE bounds in one copy and not the other (§6.12), say, or a
+  `GS_INLINE` on one (`FnSpec::cinline`, §4).
+* **Effect.** `samples/18_json.goose` is a recursive descent parser whose
+  nested functions report an error with `return ... from parse`. `parse`
+  and the functions nested in it had two copies each, the target included;
+  they now have one, and the program's C went from 6,811 lines to 5,212
+  (23% less) at `-O2`.
+* **Tests.** `test/codegen/merged_specs.goose` (`docs/testing.md`).
+
 ---
 
 ## 7. The runtime
@@ -6487,7 +6705,7 @@ state. The registry is sized to the program's region count; the runtime
 allocates it as the thread program starts and frees it together with the
 thread program's regions.
 
-**Trimming.** `os.trim_memory` (`gs_trim_memory`) walks the calling thread
+**Trimming.** `trim_memory` (`gs_trim_memory`) walks the calling thread
 program's registry and gives back each region's complete pages above its
 stack's top. Windows decommits them, stopping at the highest page the fault
 handler has committed (`gs_region::committed`). Linux drops them with
@@ -6541,8 +6759,28 @@ workers running, which the process ends. Where programs share a runtime
 object, `gs_rt_start` refuses to start one while another's regions are
 live, rather than forget them.
 
+**Entering through an export.** An export's wrapper calls its function at
+`gs_sp` 0, which reads the tops of the thread's stacks from memory. Goose
+code that is running may still hold those tops in locals (§6.10), so the
+export is only entered while no Goose code runs on the thread. A per-thread
+`gs_entry_state` says where the thread stands: 0 on a thread other than the
+one the program started on (and before `goose_init`, or after
+`goose_exit`), 1 there while no Goose code runs, and 2 while it does.
+`gs_program_init` sets 2 before the globals' initializers run, `goose_init`
+sets 1 once `main` returns, `goose_exit` sets 0, and a worker's thunk sets 2
+on its own thread. The wrapper requires 1, holds 2 around the call, and
+otherwise reports why through `gs_export_refused`, which is all an export
+call costs beyond the call itself. Where the program uses no threads,
+`GS_TLS` is empty and the state is one for the process, so a call from
+another thread is not told apart. An `extern fn` that names an export's own
+C symbol, which would make the same call from Goose code, is refused by the
+checker (`CheckExport`).
+
 **Native stacks.** Recursion consumes only the native call stack (spec
-§7.8), whose size is set when its thread starts. Running out of it ends the
+§7.8), whose size is set when its thread starts. A worker reserves
+`GS_THREAD_STACK` (8 MB) where the system's default is less, as on macOS
+(512 KB) and Windows (1 MB), so that a worker has the stack a main thread
+has; it is address space, committed as the stack grows. Running out of it ends the
 program with `goose runtime error: native call stack overflow` and exit
 status 1, as a data stack overrun does. The thread of every thread program
 prepares for this as it starts (`gs_native_stack_init`, called from
@@ -6558,6 +6796,9 @@ with a worker's data stacks. A fault from 64 KB below the thread's stack up
 to its top counts as that stack overflowing. The bounds of the stack are
 read as the thread starts (`pthread_getattr_np` on Linux,
 `pthread_get_stackaddr_np` and `pthread_get_stacksize_np` on macOS).
+For an executable, Linux's main-thread soft limit has already been raised
+to 64 MB, so those bounds are that limit rather than the 8 MB a process often
+starts with. A C host using a `--shared` library keeps its original limit.
 Elsewhere there is no way to read them, and the overflow is not reported.
 For a fault of neither kind, the runtime reinstates the handler it replaced
 and lets the fault recur under that handler, which gives the default action
@@ -6700,6 +6941,36 @@ x86-64 the search tests 16 bytes at a time:
   a switch inside the loop compiled to two indirect jumps per block);
 * with SSSE3 `pshufb` nibble tables for any other set, when the CPUID check
   that `gs_rt_start` makes finds SSSE3.
+
+A search over 32 positions or more tests 32 bytes at a time instead, when
+the same check finds AVX2 and the operating system saving the YMM
+registers (CPUID leaf 1's OSXSAVE and AVX, XCR0's bits 1 and 2, leaf 7's
+AVX2): a CPU can have AVX2 where the system or a hypervisor has it off.
+The 32-byte loops are the 16-byte ones (`GS_ANY_LOOP_W` and
+`GS_PAIR_LOOP_W` take the block's width, load and mask), on the same
+registers broadcast to both halves: the compares need nothing more, and
+`vpshufb`, which looks up each 16-byte half in its own half of the table
+register, finds the same table in both. clang and gcc build them for AVX2
+by `target("avx2")` on those functions alone, and MSVC builds AVX2
+intrinsics in any function, so the rest of the program is built for the
+target as before and runs on any x86-64 CPU. clang and gcc put a
+`vzeroupper` at those functions' returns; under MSVC the search calls
+`_mm256_zeroupper()` once they return.
+
+On AArch64 (little-endian, clang or gcc) the same loops run on NEON, which
+every such CPU has, so there is no check. The compares are NEON's, and the
+tables are looked up with `TBL` (`vqtbl1q_u8`), which gives 0 for any index
+of 16 or more: the byte masked with 0x8f indexes the low table and gives 0
+from 128 up, and the byte xor 0x80, masked the same way, indexes the high
+one. NEON has no `movemask`. A block's 0x00/0xff result is narrowed by
+`shrn` (each 16-bit lane shifted right by 4, keeping 8 bits) to one 64-bit
+word holding a nibble per byte, so the first match is its trailing zero
+count divided by 4. `GS_BMASK`, `GS_BMASK_DROP` and `GS_BMASK_FIRST` stand
+for these steps, and the loops are written once for both targets. On an
+Apple M3 Max the search runs at 1.8-4x the byte loop's speed for the
+compare kinds and the tables (SSH.log); a long search for a single rare
+byte runs at about nine-tenths of macOS's `memchr`. MSVC for ARM64 and
+big-endian AArch64 keep the byte loop.
 
 Everything else, TinyCC included, tests one byte at a time, and searches for
 a single byte with `memchr`. The last part of a range is tested by loading
@@ -6919,7 +7190,9 @@ an array of them, syncs every cached stack.
   A multi-name receive (`let a, b = f(); return a;`) copies.
 * `v.append(f())` for a `T[]`-returning `f` compiles a second copy of `f` in
   element-run form; a builtin or dispatch result there costs one `memmove`
-  of the elements over the prefix. A `T[..]` result is built on a temporary
+  of the elements over the prefix. So does a named `T[]` result whose
+  elements hold self-relative references; one of another `T[]` costs a copy
+  of its elements at the return, and a resizable named result costs nothing. A `T[..]` result is built on a temporary
   and costs one copy of its elements.
 * A fixed-size element pushed into an array is evaluated first and stored
   after, so `v.push(f(v))` may grow `v` inside `f`. A variable-size element,
@@ -6985,9 +7258,10 @@ an array of them, syncs every cached stack.
 * An optional link needs a null test on every load; a sentinel-terminated
   structure with non-optional links initialized through `self` loads with a
   plain add (`lru_nonopt`: 1.10x under MSVC).
-* The store-time range check is omitted for `u32` links at the default
-  reservation and for any width the reservation cannot exceed; `u16` links
-  keep it.
+* At the default reservation, a `u32` link into a named pool needs no
+  store-time range check. The same holds for a self-relative store into
+  its root when all fixed roots fit in 2 GB and no frame object holds
+  self-relative links.
 * A structure whose links stay within one root array has no rebasing cost
   when moved or serialized; `bytes_of` is a zero-copy view of it.
 * A plain reference parameter outside a recursive cycle has its own root
@@ -7137,11 +7411,6 @@ refuses outright:
   refinement (TODO 5). Beyond the spec's rule, a merged value or a rebound
   variable that may be rooted at a threaded class is pass-down only; the
   spec stores such a value where each of its roots could be.
-* When the entry call gave a reference, slice or holder parameter static
-  data and a back edge passes storage of its own to that parameter, the
-  back edge gets a holder result that may only be passed down. The body was
-  checked with that parameter as static data, which no record can map to
-  what the back edge passes (§3.11).
 * A plain reference parameter's root class is identified with a global pool
   only inside a recursive cycle or through the `in pool` form (§9.5 above,
   `bench/notes.md` item 1), so `index_of`, a relative store and an exact
@@ -7263,12 +7532,9 @@ refuses outright:
   what its path reached would only move the rejection to the call.
 * A shrink of a global array counts another global as holding a reference
   into it where the store record says it may (§3.10). The record is coarse
-  in two places. First, static data that a back edge returns is an inexact
-  root (`RetAltVal`), which may be any array its pointee fits, so a global
-  given such a result counts wherever it could. Second, a global holder
-  passed to a by-value holder parameter gives it class 0, with no call-site
-  facts for the class, so what the callee stores of it also counts wherever
-  it could.
+  in one place: a global holder passed to a by-value holder parameter gives
+  it class 0, with no call-site facts for the class, so what the callee
+  stores of it counts wherever it could.
 * A local holder's `contents` are one set for the whole holder (§3.6): a
   view stored in one of its fields or elements is among what a read out of
   any other field or element may point into, whatever their types. A holder
@@ -7329,7 +7595,7 @@ refuses outright:
   reason). A callee that stores a view read out of one parameter's storage
   into another parameter's storage is checked in its body by the depths of
   their classes, which bound the storage and not the views it holds. So
-  `copy_into(xs, tmp)` for a local `tmp` of views copied out of the
+  `copy_from(xs, tmp)` for a local `tmp` of views copied out of the
   parameter `xs` is an error, while the same call with slices that may each
   be `xs` or `tmp` is judged at the call by what each holds (std's
   `stable_sort` merges its last pass into `xs` instead of copying back for
@@ -7503,9 +7769,11 @@ statement (`Ast::CheckCancel`). When it is set, they throw `Cancelled`,
 which is not a `CompileError`, so neither a tentative parse nor a driver's
 catch mistakes it for one. `JsonOut` writes the replies, and `JsonQuote`
 (`json.h`) writes their strings. The protocol's positions are UTF-16 columns
-on 0-based lines; the compiler's are byte columns on 1-based lines.
-`TextIndex` converts between these positions and byte offsets over a file's
-text, and `Utf16Col` and `ByteCol` convert within a line. `PathOfUri` and
+on 0-based lines, or byte columns when the client offered `utf-8` in
+`general.positionEncodings` at `initialize` (`utf8_positions`); the
+compiler's are byte columns on 1-based lines. `TextIndex` converts between
+these positions and byte offsets over a file's text, and `ProtocolCol` and
+`ByteCol` convert within a line. `PathOfUri` and
 `UriOfPath` convert between paths and `file:` URIs as VS Code writes them
 (`file:///c%3A/dir/a.goose`). `PathKey` is the form that two ways of writing
 one file's path share; it is lower case on Windows.
@@ -7624,15 +7892,25 @@ walk of the clones records what the source alone does not say:
   the call). It is read from the clone's own names (an arm a `const for`
   generated has no counterpart among the arms of the source's match).
 * `patternvariants`: the variant each match pattern's name resolved to.
+* `constextra`: integer literal spellings and literal `bool`/string constant
+  values captured before the optimizer mutates initializers.
 
 A binding with no place is one the compiler synthesized, such as a block's
 implicit `it`.
 
 **Features** (`lsp_features.h`). Each request locates its file's analysis
 and the occurrence at its position (`Locate`, `FileIndex::At`). Hover
-renders a declaration header (`FnHeader`, `VariantHeader`), the type a clone
-gave the node, the specializations a function has (`SpecsText`) and the
-documentation comment (`DocText`, with the `//` stripped). For a name no
+renders a declaration header (`FnHeader`, `VariantHeader`, `VarDefHeader`), the
+type a clone gave the node, `= value` on a `let` or `const` header when every
+checked clone agrees on a checker-folded numeric constant (`VarDef::constknown`)
+or literal bool/string (`Analysis::constextra`, `DeclConstValue`), the
+specializations a function has (`SpecsText`) and the documentation comment
+(`DocText`, with the `//` stripped); for builtins
+(`builtins.h`, `builtindocs` compact form strings, compile-time checked via
+`CheckBuiltinDocs()`), it renders the arity-matched form, concrete call
+types and documentation (or all forms without concrete types when uncalled or
+unmatched, and `builtin .name: i64` with documentation for properties `.len`
+and `.cap`). For a name no
 instantiation reaches, hover says so. For a type that an exemplar's clone
 gave, it says that the type is an exemplar's (`NoteExemplar`: `a: T`, "in an
 exemplar instantiation"). For a name past the error that ended an exemplar,
@@ -7646,15 +7924,24 @@ follows the resolution to the declaration's name (`DefinitionOf`), and on an
 file's top-level declarations with their fields, variants and nested
 functions; workspace symbols are those of every root. Semantic tokens
 classify the occurrences by their resolution (`SemanticTokenOf`, the legend
-in `SEMANTIC_TYPES`). Signature help finds the innermost call whose
-parentheses hold the position (`FileIndex::CallAt`), and counts the commas
-before the position to find the active parameter, leaving out commas in
-string and character literals and in comments. It lists the overloads of the
-callee's name, with the resolved one active; for a UFCS call these are the
-ones the receiver's type selects (`MethodsOf`, from its clone's type), which
-is also where hover and definition look for a call the check left
-unresolved. Completion (`Completion`) looks
-at what precedes the name being typed:
+in `SEMANTIC_TYPES`, setting `SM_DEFAULTLIBRARY` for resolved builtins and
+builtin members/properties). Signature help finds the innermost call whose
+parentheses hold the position (`FileIndex::CallAt`) and counts the commas
+before the position to find the active parameter, leaving out commas in string
+and character literals and in comments. It lists the overloads of the callee's
+name and applicable builtin forms from `builtindocs`, selecting the resolved
+user overload or arity-matching builtin form and clamping `activeParameter` to
+any trailing variadic parameter. For an unresolved dot call, one helper
+(`ResolveUfcs`) mirrors `CheckUfcsCall`'s order across hover, definition,
+semantic tokens, signature help and rename refusal: `BF_MEMBER` builtins on
+`TY_ARRAY` receivers, then struct field names, type parameters (`GenericAt`),
+enclosing local functions (`LocalFnsAt`) and `MethodsOf`, then any remaining
+callable builtin that accepts the receiver (or any callable builtin when the
+receiver has no checked type or is an exemplar's opaque type). Signature help
+and free-call lookup also check `LocalFnsAt` ahead of `Namespace::functionmap`.
+Non-call properties (`.len`, `.cap`) still require a known array or slice
+receiver type (`ResolveDotProperty`). Completion (`Completion`) looks at what
+precedes the name being typed:
 
 * After a `.`, it offers the members of the value before the `.`
   (`MemberCompletions`). The innermost node ending at the `.` is the object
@@ -7662,16 +7949,19 @@ at what precedes the name being typed:
   it). The object's type from a clone gives the fields of a struct or a
   variant's payload, the functions whose first parameter takes the type
   (`FirstParamTakes`: untyped, generic, the type or a reference to it) as
-  UFCS calls, and the builtin members of its kind (`RecvKindOf`). An enum's
-  name before the `.` gives its variants, and a value no instantiation typed
-  gives every field and function.
+  UFCS calls, and the builtin members of its kind (`RecvKindOf`), all carrying
+  signatures and docs from `builtindocs` (ordered ahead of user methods only
+  for `TY_ARRAY` receivers so shared names follow `CheckUfcsCall`
+  precedence). An enum's name before the `.` gives its variants, and a value no
+  instantiation typed gives every field and function.
 * After `::`, it offers the namespace's declarations.
 * Otherwise it offers the names in scope (`ScopeCompletions`), taken from
   the parse tree alone so that a generic body has them too. In order of
   nearness (`sortText`), these are the bindings of the enclosing blocks
   declared before the position, the enclosing functions' parameters, type
   parameters and nested functions, every namespace's declarations (qualified
-  where the namespace is not the file's own), the builtins and the keywords.
+  where the namespace is not the file's own), the builtins (with signatures
+  and docs from `builtindocs`) and the keywords.
 
 References and rename share one notion of identity: the place of the
 declaration's name, as `DefinitionOf` finds it for any occurrence. Two
@@ -7710,10 +8000,14 @@ Inlay hints give two things. The first is the type of each `let` or `var`
 that has no type written, shown after its name, where the clones' `VarDef`s
 agree on it (there is no hint where the specializations differ, or where an
 exemplar knows the type only as `?`). The second is the parameter's name
-before each argument written in a call resolved to a specialization (not
-before the defaults that a global's initializer, checked in place, holds). A
-UFCS call's object stands for the first parameter, and an argument that is
-the parameter's own name gets no hint. Folding ranges are every
+before each argument written in a call resolved to a specialization, never
+before the defaults that a global's initializer, checked in place, holds.
+Multi-argument builtin calls (`>= 2` post-receiver written arguments for
+`BF_MEMBER` builtins, or `>= 2` written arguments for non-member builtins)
+likewise emit parameter hints for non-variadic parameters from `builtindocs`,
+or from the worker's parameters on `thread_spawn*`. A UFCS call's object
+stands for the first parameter, and an argument that is the parameter's own
+name gets no hint. Folding ranges are every
 brace-delimited body (a block, a match, a struct literal) and declaration
 that spans more than one line, as `region`, and every run of `//` comment
 lines, as `comment`. A body's or declaration's range ends one line early
