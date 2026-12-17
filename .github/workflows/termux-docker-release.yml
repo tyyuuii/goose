@@ -126,6 +126,7 @@ jobs:
             termux/termux-docker:aarch64 \
             bash -lc '
               set -euo pipefail
+              VERSION="$1"
               export PATH="/data/data/com.termux/files/usr/bin:$PATH"
 
               apt-get update -y
@@ -153,7 +154,7 @@ jobs:
 
               tar -czf "goose-${VERSION}-termux-arm64.tar.gz" -C dist "goose-${VERSION}-termux-arm64"
               ls -la "goose-${VERSION}-termux-arm64.tar.gz"
-            '
+            ' bash "$VERSION"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
