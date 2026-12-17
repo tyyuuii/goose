@@ -93,16 +93,6 @@ jobs:
           echo "build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
           echo "Latest upstream version: $VERSION (build=$SHOULD_BUILD)"
 
-      - name: Push version tag to fork
-        if: steps.version.outputs.build == 'true'
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          if ! git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null 2>&1; then
-            git push origin "refs/tags/$VERSION"
-          fi
-
   build:
     name: Build Termux binary and release
     needs: sync
@@ -203,7 +193,7 @@ jobs:
               --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" "$ASSET" \
-              --verify-tag \
+              --target main \
               --title "Goose ${TAG} for Termux (Android arm64)" \
               --notes-file release-notes.md \
               --repo "$GITHUB_REPOSITORY"
