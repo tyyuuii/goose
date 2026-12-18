@@ -2859,6 +2859,15 @@ def main():
             r.fail("command line paths", str(e))
     r.show_task(cli_paths)
 
+    def depfile():
+        from depfile import check_depfile
+        try:
+            check_depfile(exe, gendir)
+            r.ok("C depfile: imports, sidecars, embedded data, shader includes and rebuilds")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("C depfile", str(e))
+    r.show_task(depfile)
+
     def emit_order():
         from emit_order import check_emit_order
         try:
@@ -3095,6 +3104,16 @@ def main():
             r.fail("exit race", str(e))
     if cc:
         r.show_task(exit_race)
+
+    def abort_on_fail():
+        from abort_on_fail import check_abort_on_fail
+        try:
+            check_abort_on_fail(exe, gendir)
+            r.ok("abort on fail: GS_ABORT_ON_FAIL aborts runtime errors while exit() and JIT stay clean")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("abort on fail", str(e))
+    if cc:
+        r.show_task(abort_on_fail)
 
     def huge_pages():
         from huge_pages import check_huge_pages

@@ -1199,6 +1199,7 @@ inline const string *TypeCheck::EmbedFile(Call *c, vector<Node *> &args) {
     if (it == ast.shaders.end()) {
         string bytes;
         if (!LoadFile(path, bytes)) Error(c, cat("embed_file: cannot open ", path));
+        if (ast.embeddedinputs) ast.embeddedinputs->insert(path);
         it = ast.shaders.emplace(key, std::move(bytes)).first;
     }
     return &it->second;
@@ -1234,7 +1235,8 @@ inline const string *TypeCheck::EmbedShader(Call *c, vector<Node *> &args) {
         auto it = ast.shaders.find(path);
         if (it == ast.shaders.end()) {
             try {
-                it = ast.shaders.emplace(path, CompileShaderFile(path)).first;
+                auto blob = CompileShaderFile(path, ast.embeddedinputs.get());
+                it = ast.shaders.emplace(path, std::move(blob)).first;
             } catch (CompileError &e) {
                 Error(c, cat("embed_shader: ", e.msg));
             }
@@ -1257,7 +1259,8 @@ inline const string *TypeCheck::EmbedShader(Call *c, vector<Node *> &args) {
     auto it = ast.shaders.find(key);
     if (it != ast.shaders.end()) return &it->second;
     try {
-        it = ast.shaders.emplace(key, CompileShader(source, callfile, stage)).first;
+        auto blob = CompileShader(source, callfile, stage, ast.embeddedinputs.get());
+        it = ast.shaders.emplace(key, std::move(blob)).first;
     } catch (CompileError &e) {
         int line;
         string msg;
@@ -1612,7 +1615,7 @@ inline void TypeCheck::GrowOnlyShrinkAt(Node *c, const string &op, VarDef *vd,
     }
     if (!frames.back().spec)
         Error(c, cat("cannot ", op, " ", what, " in a global initializer (§5.1)"));
-    if (deferbodies) NoteDeferShrink(vd, bound, true);
+    if (deferbodies) NoteDeferShrink(vd, bound, true, op, what, arr, viaclass);
     if (vd->reusable)
         Error(c, cat("cannot ", op, " reusable pool ", what,
                      ": its slots stay live for the freelist (§5.4)"));
@@ -4087,13 +4090,18 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
     // unbalanced, under its root or another that may name it: an inexact
     // or bound one, or a parameter class, which may be a global, a
     // captured variable or another class (MayAliasRoots; two classes of
-    // one activation only the call sites could tell apart).
+    // one activation only the call sites could tell apart). A resizable
+    // array of another type is another array, whatever the roots
+    // (CheckGrowsSince).
     auto judge = [&](const Hit &h) {
         if (h.growonly || h.balance == SB_UNBALANCED) return SB_UNBALANCED;
         auto judged = h.balance;
+        auto harr = SoleResizableIn(h.arr);
         for (auto &u : hits) {
             if (u.growonly || MayAliasRoots(h.root, !h.bound, u.root, !u.bound) == AL_NO)
                 continue;
+            auto uarr = SoleResizableIn(u.arr);
+            if (harr && uarr && !TopConstEq(harr, uarr)) continue;
             if (u.balance == SB_UNBALANCED) return SB_UNBALANCED;
             judged = std::max(judged, u.balance);
         }

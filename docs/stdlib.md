@@ -13,6 +13,7 @@
 - [quat](#quat)
 - [math](#math)
 - [os](#os)
+- [path](#path)
 - [time](#time)
 - [ffi](#ffi)
 - [binary](#binary)
@@ -27,8 +28,8 @@
 
 </details>
 
-The standard library has twenty-one modules under `stdlib/`: `std`,
-`dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, `os`, `time`, `ffi`, `binary`,
+The standard library has twenty-two modules under `stdlib/`: `std`,
+`dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, `os`, `path`, `time`, `ffi`, `binary`,
 `base64`, `csv`, `json`, `regex`, `audio`, `gfx`, `physics`, `ui`, and `exception`.
 Import each module by name,
 for example `import std;`. The compiler locates the library in its source
@@ -60,7 +61,8 @@ For **text rendering, fonts and game HUDs**, start with
 binary file formats, use [`binary`](#binary); `from_bytes` reads Goose's own
 serialization format. Text formats are handled by [`json`](#json),
 [`csv`](#csv), and [`base64`](#base64), and [`regex`](#regex) searches text
-with regular expressions. [`time`](#time) converts UTC dates and timestamps.
+with regular expressions. [`path`](#path) splits and joins file paths and takes
+their extensions, and [`time`](#time) converts UTC dates and timestamps.
 
 The library uses these conventions:
 
@@ -109,7 +111,7 @@ reference is stored back into re-encodes it. For a
   but its temporary array cannot hold copies of self-relative links (spec
   §3.9).
 * The `std`, `dictionary`, `slot_pool`, `slice_pool`, `vec`, `mat`, `quat`, `math`, and `os` names are global;
-  `time`, `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `audio`, `gfx`,
+  `path`, `time`, `ffi`, `binary`, `base64`, `csv`, `json`, `regex`, `audio`, `gfx`,
   `physics`, `ui` and `exception` use their own namespaces, and so do the
   helpers `std` and `json` read and write float text with, in `float_text`,
   and `std`'s ASCII character classes, in `ascii`.
@@ -1352,6 +1354,53 @@ can continue to use ordinary file operations and their chosen locations.
 diverge. Subprocesses and networking are not in v1; they arrive as
 `extern fn`s when a program needs them.
 
+## path
+
+Path splitting, extension and joining over UTF-8 byte slices. `import path;`
+puts the functions in namespace `path`. Nothing touches the filesystem:
+`split` and `ext` return read-only slices into their input, and `join`
+appends to a caller-provided `u8[>..]&`.
+
+```goose
+fn split(p: const u8[:]) -> const u8[:], const u8[:]
+fn ext(p: const u8[:]) -> const u8[:]
+fn join(out: u8[>..]&, a: const u8[:], b: const u8[:])
+```
+
+Both `/` and `\` are treated as separators on every platform. A path's root
+is `/` (or `\`), a Windows drive prefix `C:`, or a drive prefix with a
+separator `C:/` (or `C:\`).
+
+`split` returns `p`'s directory and its last name as slices into `p`,
+without the separators between and after them. A root-only or empty path
+gives `(root, "")`, and a single relative name gives `("", name)`. `ext`
+returns the extension of `p`'s last name including its leading `.`, or an
+empty slice when there is none: `.`, `..`, and leading-dot names such as
+`.gitignore` have no extension, while `archive.tar.gz` yields `.gz` and
+`.a.b` yields `.b`.
+
+`join` appends `b` as seen from the directory `a`: when `b` has a root,
+only `b` is appended; otherwise `a` is appended, followed by `/` if `a` is
+non-empty and does not end in a separator, followed by `b`. The bytes of `a`
+and `b` are left alone: `join` does not clean paths, resolve `..`, or rewrite
+`\` to `/`.
+
+```goose
+import std;
+import path;
+
+fn main() {
+    var p: u8[>..] = [];
+    path::join(p, "assets/levels", "e1m1.wad");
+    let dir, name = path::split(p);
+    print(p, " | ", dir, " | ", name, " | ", path::ext(p));
+}
+```
+
+```
+assets/levels/e1m1.wad | assets/levels | e1m1.wad | .wad
+```
+
 ## time
 
 UTC calendar arithmetic and RFC 3339 timestamps. `import time;` puts the
@@ -1715,6 +1764,52 @@ json::format_number(out, player.x);
 out.push(',');
 json::format_number(out, player.y);
 out.append("]}");
+```
+
+For structured output without building a document tree, `Writer` writes
+brackets, commas and indentation directly into `out`:
+
+```goose
+struct Writer { out: u8[>..]&, indent: i64 = 0, ... }
+fn write_object<F>(w: Writer&)              // '{', F(), '}'
+fn write_array<F>(w: Writer&)               // '[', F(), ']'
+fn write_key(w: Writer&, key: const u8[:])
+fn write_null(w: Writer&)
+fn write_bool(w: Writer&, b: bool)
+fn write_int(w: Writer&, v: i64)
+fn write_number(w: Writer&, v: f64)
+fn write_string(w: Writer&, s: const u8[:])
+```
+
+Construct a writer with `json::Writer { out: out, .. }` for compact JSON, or
+set `indent` to a positive space count for pretty-printed output matching
+`format_node` (nonempty containers one member or element per line with
+`indent` spaces per level and `": "` after keys, empty containers on one line,
+no trailing newline). Scalar values use `format_bool`, `format_int`,
+`format_number` and `format_string`, so NaN and infinities write as `null` and
+bytes from 0x80 up pass through unchanged. Because containers are written as
+blocks, unclosed or mismatched brackets cannot occur; other structural misuse
+— a second root value, a value inside an object without a key, a key outside
+an object, two keys in a row, or a key left without a value when its object
+closes — fails an assertion.
+
+```goose
+import json;
+
+fn main() {
+    var out: u8[>..] = [];
+    var w = json::Writer { out: out, indent: 2, .. };
+    w.write_object() {
+        w.write_key("name");
+        w.write_string("hero");
+        w.write_key("pos");
+        w.write_array() {
+            w.write_number(1.5);
+            w.write_number(-2.25);
+        };
+    };
+    print(out);
+}
 ```
 
 `format_node(out: u8[>..]&, n: Node&, indent: i64 = 0)` appends
