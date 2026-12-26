@@ -95,8 +95,15 @@ struct Parser {
     int tentative = 0;
     struct Tentatively {
         Parser &p;
-        Tentatively(Parser &_p) : p(_p) { p.tentative++; }
-        ~Tentatively() { p.tentative--; }
+        bool prev;
+        Tentatively(Parser &_p) : p(_p), prev(_p.lex.silent) {
+            p.tentative++;
+            p.lex.silent = true;
+        }
+        ~Tentatively() {
+            p.tentative--;
+            p.lex.silent = prev;
+        }
     };
     // The incomplete `.` (Dot::incomplete) the statement being parsed holds,
     // if any: kept as a statement of its own where the rest of the
@@ -110,7 +117,10 @@ struct Parser {
     Parser(Ast &_ast, string_view filename, const string &source, int _fileidx)
         : ast(_ast), lex(filename, source, _fileidx), fileidx(_fileidx) {}
 
-    [[noreturn]] void Error(const string &msg) { lex.Error(msg); }
+    [[noreturn]] void Error(const string &msg) {
+        if (tentative) throw CompileError {};
+        lex.Error(msg);
+    }
 
     // An error the parse goes on past, reported through the program as the
     // driver and the server read them. A parser's error carries its
@@ -1481,15 +1491,18 @@ struct Parser {
             lex.Next();
             auto upto = lex.tok == T_IDENT && lex.attr == "upto";
             if (t->kind == TY_INT && !forbindtype && (lex.tok == T_IN || upto)) {
-                // `u32 in a` / `u32 upto a` (docs/design/index_types.md).
+                // `u32 in a` / `u32 in? a` / `u32 upto a` (docs/design/index_types.md).
                 if (!IsUnsigned(t->intstorage))
                     Error(cat("an index type is unsigned (u8, u16, u32 or u64), not ",
                               IntStorageName(t->intstorage)));
                 lex.Next();
+                auto opt = !upto && lex.tok == T_QUESTION;
+                if (opt) lex.Next();
                 auto it = ast.NewType(TY_INT, line);
                 it->intstorage = t->intstorage;
                 it->ix = ast.NewDetail<TypeIndex>();
                 it->ix->upto = upto;
+                it->ix->opt = opt;
                 it->ix->line = CurLine();
                 it->ix->name = ParseStorageName(upto ? "bound type" : "index type");
                 it->ix->ns = curns;
@@ -1498,8 +1511,9 @@ struct Parser {
                 if (lex.tok == T_LBRACKET || lex.tok == T_BITAND || lex.tok == T_QUESTION ||
                     lex.tok == T_DOTDOT || lex.tok == T_DOT)
                     Error(cat("an index type takes no postfix: parenthesize it, as in (",
-                              IntStorageName(it->intstorage), upto ? " upto " : " in ",
-                              it->ix->name, ")", TokStr()));
+                              IntStorageName(it->intstorage),
+                              upto ? " upto " : opt ? " in? " : " in ", it->ix->name, ")",
+                              TokStr()));
                 return it;
             }
             return t;
@@ -2194,6 +2208,9 @@ struct Parser {
         Tentatively t(*this);
         Role(R_ANGLE_OPEN);
         lex.Next();  // The '<'.
+        if (lex.tok != T_IDENT && lex.tok != T_COLONCOLON && lex.tok != T_CONST &&
+            lex.tok != T_FN && lex.tok != T_LPAREN && !IsPrimTypeToken(lex.tok))
+            return backtrack();
         try {
             for (;;) {
                 tyargs.push_back(ParseType());
@@ -2495,7 +2512,10 @@ struct Parser {
                 if (!ok || !IsNext(T_FATARROW)) ok = false;
             } catch (CompileError &) { ok = false; }
             if (ok) {
-                if (dup) dup->Error(cat("duplicate parameter name: ", dup->attr));
+                if (dup) {
+                    dup->silent = lex.silent;
+                    dup->Error(cat("duplicate parameter name: ", dup->attr));
+                }
                 fv->params = std::move(params);
                 fv->explicit_params = true;
             } else {
