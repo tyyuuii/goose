@@ -51,6 +51,17 @@ inline string CodeGen::LenCast(const Loc &lv) {
 inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
     auto an = c->ArgNodes();
     auto ln = c->line;
+    // An element or fill value that cannot complete (§7.3) ends the call: a
+    // result something is written to use is a zero that nothing reads.
+    if (an.size() > 1 && IsVoidT(an.back()->exprtype)) {
+        RecvLoc(an[0]);
+        for (size_t i = 1; i + 1 < an.size(); i++) GenPure(an[i]);
+        GenAny(an.back(), Dst {});
+        if (c->rettypes.empty()) return {};
+        auto t = T();
+        FixedLocal(c->rettypes[0], t, "{0}");
+        return { t };
+    }
     switch ((BuiltinKind)c->builtin) {
         case B_PRINT: {
             // The whole line, newline included, is rendered before any of
@@ -72,16 +83,32 @@ inline vector<string> CodeGen::EmitBuiltin(Call *c, Dst d0) {
             // A condition proven to hold (Call::nobc) is still evaluated,
             // for the checks and effects of its own, which leaves nothing in
             // the C of one that has none.
+            // A `requires` clause's are those of its arithmetic, overflow in a
+            // debug build among them.
+            function<bool(Node *)> aborts = [&](Node *n) {
+                auto b = Is<Binary>(n);
+                auto any = Is<AsCast>(n) || Is<Unary>(n) ||
+                           (b && (b->op == T_PLUS || b->op == T_MINUS || b->op == T_MUL ||
+                                  b->op == T_DIV || b->op == T_MOD));
+                n->Children([&](Node *ch) { any = any || aborts(ch); });
+                return any;
+            };
+            if (c->req && c->nobc && !aborts(an[0])) return {};
+            auto fail = [&] {
+                // What the report says of a clause it says of the calls.
+                return c->req ? cat("gs_abort(GS_E_REQUIRES, ", DebugLocArgs(ln), ");")
+                              : cat("gs_abort(GS_E_ASSERT, ", LocArgs(ln, AB_ASSERT), ");");
+            };
             if (BranchChain(an[0])) {
                 auto ok = Lbl();
                 GenBranch(an[0], true, ok);
-                if (!c->nobc) L("gs_abort(GS_E_ASSERT, ", LocArgs(ln, AB_ASSERT), ");");
+                if (!c->nobc) L(fail());
                 L(ok, ":;");
                 return {};
             }
             auto x = GenTruth(an[0]);
             if (c->nobc) L("(void)(", x, ");");
-            else L("if (!(", x, ")) gs_abort(GS_E_ASSERT, ", LocArgs(ln, AB_ASSERT), ");");
+            else L("if (!(", x, ")) ", fail());
             return {};
         }
         case B_ABORT: {

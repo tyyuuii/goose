@@ -712,8 +712,9 @@ struct TypeCheck {
     vector<VarDef *> vars;                            // All in-scope variables, all frames.
     vector<pair<int, SFunction *>> localfns;          // Nested fns, with their scope index.
     // The overload sets of nested functions bound as function values
-    // (FnValBind::set): one copy of each, so that equal sets compare equal.
-    std::set<vector<SFunction *>> localfnsets;
+    // (FnValBind::set), and those `return ... from` names (FnSpec::Need): one
+    // copy of each, so that equal sets compare equal.
+    std::set<vector<SFunction *>> fnsets;
     int scopeserial = 0;
     deque<DeclSite> declsites;
     // The latest declaration site of each nested function, by the
@@ -803,10 +804,11 @@ struct TypeCheck {
     // ------------------------------------------------------------------
     // Errors, with the compile-time instantiation chain (§7.7).
 
-    string Where(Line l) {
+    static string Where(const Ast &ast, Line l) {
         if (l.fileidx < 0 || l.fileidx >= (int)ast.sources.size()) return "?";
         return cat(ast.sources[l.fileidx].first, ":", l.line);
     }
+    string Where(Line l) { return Where(ast, l); }
 
     // Whether declared type t names type variable `name` where Subst replaces
     // it, so that the substituted type shows what the variable is bound to.
@@ -908,6 +910,21 @@ struct TypeCheck {
         }
     }
 
+    static bool ShowFrame(vector<Diagnostic::Related> &out, int nth, int chain) {
+        if (chain <= MAXCHAIN || nth <= MAXCHAIN / 2 || nth > chain - MAXCHAIN / 2) return true;
+        if (nth == MAXCHAIN / 2 + 1)
+            out.push_back({ {}, cat("... ", chain - MAXCHAIN, " more instantiations") });
+        return false;
+    }
+
+    static Diagnostic::Related Instantiation(const Ast &ast, SFunction *sf, FnSpec *sp, Line call) {
+        string s = sf->isthread ? "in thread_fn " : "in fn ";
+        if (!sp) Append(s, sf->qname, "()");
+        else DumpInstance(ast, s, sf, sp->argtypes, sp->litparams, sp->bindings, sp->fnvals);
+        Append(s, " instantiated from ", Where(ast, call));
+        return { LocOf(call), std::move(s) };
+    }
+
     // The compile-time call path, innermost first: one entry per
     // instantiation, at the call that made it.
     void InstantiationChain(vector<Diagnostic::Related> &out, string_view lasttrace = {}) {
@@ -935,12 +952,7 @@ struct TypeCheck {
                 continue;
             }
             if (!f.sf || f.isfunval) continue;
-            nth++;
-            if (chain > MAXCHAIN && nth > MAXCHAIN / 2 && nth <= chain - MAXCHAIN / 2) {
-                if (nth == MAXCHAIN / 2 + 1)
-                    out.push_back({ {}, cat("... ", chain - MAXCHAIN, " more instantiations") });
-                continue;
-            }
+            if (!ShowFrame(out, ++nth, chain)) continue;
             if (f.sf->coro) {
                 // A coroutine's body, checked as its resume function: for a
                 // resume, or to lay out its frame for whatever first needed
@@ -965,12 +977,7 @@ struct TypeCheck {
                 if (layout) break;
                 continue;
             }
-            string s = f.sf->isthread ? "in thread_fn " : "in fn ";
-            if (!f.spec) Append(s, f.sf->qname, "()");
-            else DumpInstance(s, f.sf, f.spec->argtypes, f.spec->litparams, f.spec->bindings,
-                              f.spec->fnvals);
-            Append(s, " instantiated from ", Where(f.callline));
-            out.push_back({ LocOf(f.callline), std::move(s) });
+            out.push_back(Instantiation(ast, f.sf, f.spec, f.callline));
         }
     }
 
@@ -978,10 +985,10 @@ struct TypeCheck {
     // bindings of type variables a parameter type names; the others are
     // listed, and so are the bound function values (`size<T = f64>()`,
     // `apply<F = wide>(i64)`), or distinct specializations would print alike.
-    void DumpInstance(string &s, SFunction *sf, const vector<TypeExpr *> &argtypes,
-                      const vector<int> &litparams,
-                      const vector<pair<string_view, TypeExpr *>> &bindings,
-                      const vector<pair<string_view, FnValBind>> &fnvals) {
+    static void DumpInstance(const Ast &ast, string &s, SFunction *sf,
+                             const vector<TypeExpr *> &argtypes, const vector<int> &litparams,
+                             const vector<pair<string_view, TypeExpr *>> &bindings,
+                             const vector<pair<string_view, FnValBind>> &fnvals) {
         s += sf->qname;
         auto listed = false;
         auto item = [&](string_view n) {
@@ -994,7 +1001,7 @@ struct TypeCheck {
                 item(n);
                 auto fv = fb.fv;
                 if (fb.named) s += fb.named->qname;
-                else if (fv) Append(s, "{block at ", Where(fv->line), ":", fv->line.col, "}");
+                else if (fv) Append(s, "{block at ", Where(ast, fv->line), ":", fv->line.col, "}");
                 else s += "?";
             }
             auto named = false;
@@ -1017,7 +1024,7 @@ struct TypeCheck {
     }
 
     // A type as a diagnostic shows it: cut short past any useful length.
-    void DumpShort(string &s, const TypeExpr *t) {
+    static void DumpShort(string &s, const TypeExpr *t) {
         auto limit = s.size() + 200;
         t->Dump(s, limit);
         if (s.size() > limit) {
@@ -2274,16 +2281,41 @@ struct TypeCheck {
     // What a holder lying where `at` points holds: where it lies in one local
     // holder exactly, no more than what was stored into that local, which its
     // record says (§9.5); anywhere else, whatever outlives the storage there,
-    // with the containers it was read out of where `keepfrom` (Bounds).
-    static Roots HeldAt(const Roots &at, bool keepfrom = false) {
+    // with the containers it was read out of where `keepfrom` (Bounds). A
+    // body nested in the holder's function reads it by this as by its name
+    // (NoteEnvRead).
+    Roots HeldAt(const Roots &at, bool keepfrom = false) {
         auto src = HolderSource(at);
-        if (src && src->heldholder) return src->heldholder->contents;
-        if (src && src->type && !src->isglobal && !IsRefOrSlice(src->type))
+        if (src && src->heldholder) src = src->heldholder;
+        else if (!src || !src->type || src->isglobal || IsRefOrSlice(src->type)) src = nullptr;
+        if (src) {
+            NoteEnvRead(src);
             return src->contents;
+        }
         if (!keepfrom) return Bounds(at);
         Roots r = at;
         r.Weaken();
         return r;
+    }
+    // As HeldAt, for a function that reaches everything lying where `at`
+    // points: in a root struct each field, one of reference or slice type
+    // too, has a record of its own (RootComponent), which the struct's does
+    // not repeat, and which a nested body reads as it does the struct's.
+    Roots HeldInAll(const Roots &at) {
+        auto src = HolderSource(at);
+        if (!src || !src->type || src->isglobal ||
+            (IsRefOrSlice(src->type) && !src->componentowner))
+            return HeldAt(at);
+        Roots held;
+        vector<VarDef *> work { src };
+        while (!work.empty()) {
+            auto v = work.back();
+            work.pop_back();
+            NoteEnvRead(v);
+            held.Add(v->contents);
+            for (auto c : v->components) if (c) work.push_back(c);
+        }
+        return held;
     }
     // A holder that lies in the storage a parameter's class stands for alone
     // (Val::holderfrom) holds views that storage holds: its contents there
@@ -2520,6 +2552,7 @@ struct TypeCheck {
     bool FitsPlain(Val &v, TypeExpr *dt);
     static string ConstStr(const Val &v);
     Val CheckCond(Node *&n);
+    void CheckRequirement(const Requirement *req, Node *cond);
     bool TestOptIndex(Node *&n, const Val &v);
     string OptIndexWhy(Node *at, TypeExpr *t);
     [[noreturn]] void OptIndexError(Node *at, TypeExpr *t) { Error(at, OptIndexWhy(at, t)); }
@@ -2910,9 +2943,10 @@ struct TypeCheck {
     bool ThreadStorable(VarDef *r);
     void Unthread(VarDef *cls, const string &why);
     string CycleStoreError(VarDef *root, const string &more = {});
-    template<typename F> void NeedOnPath(FnSpec *spec, FnSpec *t, Node *at, int n, F step);
+    template<typename F>
+    void NeedOnPath(FnSpec *spec, FnSpec::Need need, Node *at, int n, F step);
     void ValidateNeeds(FnSpec *spec, Node *callnode);
-    void AddNeed(FnSpec *s, FnSpec *t);
+    void AddNeed(FnSpec *s, FnSpec::Need need);
     // The record of a callee a call reads: the callee's own once it is
     // checked, the round before's while it is in progress (a back edge), and
     // none in a cycle's first round.
@@ -3108,7 +3142,7 @@ struct TypeCheck {
     Val CheckLoweredCall(Call *c, SFunction *sf, TypeExpr *expected);
     void CheckVarDecl(VarDecl *vd, bool global);
     void CheckBindingRoot(VarDef *d, const Val &v, Node *at);
-    void CheckCycleInit(VarDef *d, int fi, int calls);
+    void CheckCycleInit(TypeExpr *t, const string &var, int fi, int calls);
     void AssignableClassCheck(TypeExpr *t, Node *at);
     void CheckAssign(Assign *a);
     void RecordLocation(Node *lval, const LVal &held, bool throughref, Line at);
@@ -3442,8 +3476,9 @@ struct TypeCheck {
         bool exact = false;   // root is the array itself, not a bound on its lifetime.
         string what;
         bool shrink = false;
-        // The type of the resizable array grown or shrunk (SoleResizableIn),
-        // null where the checker cannot tell.
+        // The type of the limited array, or of the resizable one
+        // (SoleResizableIn), grown or shrunk, null where the checker cannot
+        // tell.
         TypeExpr *arr = nullptr;
     };
 

@@ -825,21 +825,11 @@ inline void InlineBlock::EmitBody(CodeGen &cg, const Dst &d) {
     cg.termjump = false;
 }
 
-// Whether a call of user code never resumes its caller (FnRecord::mayreturn):
-// its callee, or every case of a dispatch, aborts, loops forever or returns
-// from a function around the caller.
-inline bool CodeGen::NeverReturns(Call *c) {
-    if (c->builtin >= 0 || c->fvbody) return false;
-    auto never = [](const FnSpec *s) { return s && !s->record.mayreturn; };
-    if (!c->dispatch.empty()) return all_of(c->dispatch.begin(), c->dispatch.end(), never);
-    return never(c->spec);
-}
-
 inline void Call::CgAny(CodeGen &cg, const Dst &d) {
     if (lowered) return cg.GenAny(lowered, d);
     // A call that does not return fits any destination, whatever result type
     // it declares (§7.3): its value never exists, so nothing is stored.
-    if (d.k != DK_DISCARD && cg.NeverReturns(this)) {
+    if (d.k != DK_DISCARD && NeverReturns()) {
         cg.EmitCall(this, Dst {});
         return;
     }
@@ -1031,6 +1021,10 @@ inline void Assign::CgStmt(CodeGen &cg) {
     // (TypeCheck::CheckSuspension), independently of the target itself.
     if (op != T_ASSIGN) {
         assert(lv.val);
+        if (cg.IsVoidT(rhs->exprtype)) {   // It cannot complete (§7.3).
+            cg.GenAny(rhs, Dst {});
+            return;
+        }
         auto old = cg.HasStmts(rhs) ? cg.Snapshot(lv.t, lv.s) : lv.s;
         if (coroold) cg.vnames[coroold] = old;
         if (lv.t->kind == TY_STRUCT || lv.t->kind == TY_ARRAY) {

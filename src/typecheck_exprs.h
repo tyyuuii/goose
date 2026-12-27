@@ -706,8 +706,9 @@ template<typename F> void TypeCheck::HeldOperands(F f) {
 
 // Every part of the statement that runs after the point being checked: the
 // operands each node on the path has not evaluated yet, the one being
-// checked excluded, and where the point is in the head of a construct, the
-// parts the head decides between. Each comes with the frame it is checked in.
+// checked excluded, where the point is in the head of a construct, the parts
+// the head decides between, and where it is in an argument, the call's
+// trailing block. Each comes with the frame it is checked in.
 template<typename F> void TypeCheck::LaterOperands(F f) {
     for (size_t k = 0; k < cur.nodepath.size(); k++) {
         auto &e = cur.nodepath[k];
@@ -717,7 +718,11 @@ template<typename F> void TypeCheck::LaterOperands(F f) {
             auto at = i++;
             if (at > e.pos || (last && at == e.pos)) f(ch, e.frame);
         });
-        if (!last) AfterHead(e.node, cur.nodepath[k + 1].node, [&](Node *p) { f(p, e.frame); });
+        if (last) continue;
+        // Not of the call the path ends at: the point is its callee's effects,
+        // and what the block reads after those the callee's own check judged.
+        if (auto c = Is<Call>(e.node); c && c->trailing) f(c->trailing, e.frame);
+        AfterHead(e.node, cur.nodepath[k + 1].node, [&](Node *p) { f(p, e.frame); });
     }
 }
 
@@ -1095,9 +1100,11 @@ inline Val TypeCheck::CheckInferredResult(Node *&n, FnSpec *tspec) {
 }
 
 // The whole of array-valued n as a slice: `n[..]`, synthesized for an
-// equality between array kinds (§4.5).
+// equality between array kinds (§4.5), and for an operator's result where a
+// slice or an array of another kind goes (CheckValue).
 inline Node *TypeCheck::WholeSlice(Node *n) {
     auto se = ast.New<SliceExpr>(n->line, n);
+    se->end = n->end;
     se->cmpview = true;
     return se;
 }
@@ -1168,6 +1175,14 @@ inline Val TypeCheck::CheckValue(Node *&n, TypeExpr *expected, bool callsite, bo
         NoRelRefCopy(n, expected);
         NoLimitedLinkDrop(n, from, expected);
         if (moved && reachable && HoldsLinear(expected)) ConsumeLinear(n, viaref);
+        // A slice of an operator's array result (§3.10), or an array of
+        // another kind constructed from it (§4.2): the operator node keeps
+        // the array type, which nothing else says it computes.
+        if (from->kind == TY_ARRAY && (Is<Binary>(n) || Is<Unary>(n)) &&
+            (v.type->kind == TY_SLICE || (v.type->kind == TY_ARRAY && !TypeEq(from, v.type)))) {
+            n->exprtype = from;
+            n = WholeSlice(n);
+        }
         if (reachable && expected->kind == TY_FLT) {
             if (IsIntT(from)) ToFloat(n, from, expected);
             else if (litfloat && !TypeEq(from, expected)) RetypeFlex(n, expected);
@@ -1251,7 +1266,9 @@ inline void TypeCheck::MustFit(Val &v, Node *n, TypeExpr *dt) {
     fitnode = n;
     auto from = LoadType(v.type);
     if (FitsAt(v, dt)) {
-        if (IsIntT(dt) && !TypeEq(from, dt)) {
+        if (v.isnull) {
+            RetypeBranches(n, dt);
+        } else if (IsIntT(dt) && !TypeEq(from, dt)) {
             RelyOnNamed(v, n);
             if (v.flexint && dt->intstorage != IS_VARINT) RetypeFlexInt(n, dt);
         } else if (IsF32(dt) && from->kind == TY_FLT && !IsF32(from)) {
@@ -1662,6 +1679,66 @@ inline bool TypeCheck::FitsPlain(Val &v, TypeExpr *dt) {
 
 inline string TypeCheck::ConstStr(const Val &v) {
     return v.uns ? cat((uint64_t)v.ival) : cat(v.ival);
+}
+
+// A conjunct of a `requires` clause (§7.17), checked as the condition it is:
+// a comparison of what the bounds analysis reads at every call (BCE::TermOf,
+// BCE::LenTermOf), so that a caller that keeps to it can be shown to.
+inline void TypeCheck::CheckRequirement(const Requirement *req, Node *cond) {
+    auto refuse = [&](Node *n, string_view what) {
+        dumpwritten = true;
+        string text;
+        n->Dump(text, 0);
+        dumpwritten = false;
+        if (text.starts_with("(") && text.ends_with(")")) text = text.substr(1, text.size() - 2);
+        if (auto nl = text.find('\n'); nl != string::npos) text = cat(text.substr(0, nl), " …");
+        Error(n, cat("fn ", req->sf->qname, "'s requires clause: `", text, "` is ", what,
+                     "; a clause is comparisons of integer variables, constants and array "
+                     "lengths, joined by && (§7.17): assert any other condition in the body"));
+    };
+    auto arrays = [&](Node *n) {
+        for (; !Is<Ident>(n); n = Is<Dot>(n)->obj)
+            if (auto d = Is<Dot>(n); !d || !d->IsField()) return false;
+        return true;
+    };
+    function<void(Node *)> operand = [&](Node *n) {
+        if (auto d = Is<Dot>(n)) {
+            if (d->member == B_LEN) {
+                if (!arrays(d->obj)) refuse(n, "not the length of a variable or a field of one");
+                return;
+            }
+            if (d->member == B_CAP) refuse(n, "a capacity");
+        }
+        if (!n->exprtype || n->exprtype->kind != TY_INT) refuse(n, "not an integer");
+        if (Is<IntLit>(n)) return;
+        if (auto id = Is<Ident>(n)) {
+            if (id->vdef && id->vdef->type && id->vdef->type->kind == TY_REF)
+                refuse(n, "read through a reference");
+            return;
+        }
+        if (auto u = Is<Unary>(n); u && u->op == T_MINUS) return operand(u->child);
+        if (auto ac = Is<AsCast>(n)) return operand(ac->child);
+        if (auto b = Is<Binary>(n)) {
+            switch (b->op) {
+                case T_PLUS: case T_MINUS: case T_MUL: case T_DIV: case T_MOD:
+                case T_BITAND: case T_SHL: case T_SHR:
+                    operand(b->left);
+                    operand(b->right);
+                    return;
+                default: break;
+            }
+        }
+        refuse(n, Is<Dot>(n) ? "read out of a field" : Is<Index>(n) ? "read out of an element"
+                  : Is<Call>(n) ? "the result of a call" : "not arithmetic the analysis follows");
+    };
+    auto b = Is<Binary>(cond);
+    switch (b ? b->op : T_EOF) {
+        case T_LT: case T_LTEQ: case T_GT: case T_GTEQ: case T_EQ: case T_NEQ:
+            operand(b->left);
+            operand(b->right);
+            return;
+        default: refuse(cond, "not a comparison");
+    }
 }
 
 // Conditions: bool, or an optional (§3.8 truthiness + narrowing). Plain
@@ -2195,10 +2272,11 @@ inline Val TypeCheck::CheckBinaryResult(Binary *b, Val &lv, Val &rv, const FlowM
                 Error(b, cat("only optionals compare against null, not ",
                              TypeStr(other)));
             // Lane comparisons use the operands' values directly, so the
-            // null must have its index width and all-ones representation.
-            auto t = narrowedopt ? oid->vdef->type : other;
-            if (IsIndexOpt(t)) {
-                auto null = lv.isnull ? b->left : b->right;
+            // null must have its index width and all-ones representation, and
+            // one a construct or a block gives the type it is compared as.
+            auto t = LoadType(narrowedopt ? oid->vdef->type : other);
+            auto null = lv.isnull ? b->left : b->right;
+            if (IsIndexOpt(t) || !Is<NullLit>(null)) {
                 null->exprtype = t;
                 RetypeBranches(null, t);
             }
@@ -2279,6 +2357,7 @@ inline Val TypeCheck::CheckBinaryResult(Binary *b, Val &lv, Val &rv, const FlowM
         if (TypeEq(lt, rt) && ElementwiseOK(lt)) {
             Val v;
             v.type = lt;
+            v.Set(TempRoot(), false);
             return v;
         }
         if ((b->op == T_MUL || b->op == T_DIV) && numeric(lt) != numeric(rt)) {
@@ -2291,6 +2370,7 @@ inline Val TypeCheck::CheckBinaryResult(Binary *b, Val &lv, Val &rv, const FlowM
                 RetypeOperand(sn, sv, scalar);
                 Val v;
                 v.type = aggregate;
+                v.Set(TempRoot(), false);
                 return v;
             }
         }
@@ -2526,6 +2606,7 @@ inline Val TypeCheck::NumericUnary(Unary *u, const Val &cv, bool trial) {
                     return fail(cat("cannot negate a value of type ", TypeStr(t),
                                     ", which holds the unsigned type ", TypeStr(leaf)));
                 r.type = t;
+                r.Set(TempRoot(), false);
             } else {
                 return fail(cat("cannot negate a value of type ", TypeStr(t)));
             }

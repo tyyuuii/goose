@@ -461,6 +461,7 @@ inline Prov TypeCheck::SlotView(const Prov &p, TypeExpr *slice) {
         // which is never bound: what was stored in the field says where its
         // slice points, as it does for any other field.
         if (r->type && IsRefOrSlice(r->type) && !r->componentowner) {
+            NoteEnvRead(r);
             auto v = RefProvOf(r);
             out.Add(v);
             out.writable = out.writable && v.writable;
@@ -1149,8 +1150,9 @@ inline Val TypeCheck::MergeVals(const Val &a, bool areach, const Val &b, bool br
                       ", which it only borrows"));
     Val v;
     // Branches that are all integer constants are one of them, a constant
-    // of no committed type yet (Val::litint); floats of literals and the
-    // integers beside them a float of literals (Val::litfloat). Either kind
+    // of no committed type yet (Val::litint, or Val::flexint where one is a
+    // `~c` or a shift of a constant); floats of literals and the integers
+    // beside them a float of literals (Val::litfloat). Either kind
     // of branch beside one of a type of its own adapts to that type, as it
     // would at any typed destination (§3.1, §6.3, §6.4): an integer constant
     // to an integer type it fits, a float of literals to a float's width.
@@ -1189,15 +1191,16 @@ inline Val TypeCheck::MergeVals(const Val &a, bool areach, const Val &b, bool br
     int64_t alo, ahi, blo, bhi;
     if (IsIndexOpt(a.type) || IsIndexOpt(b.type)) {
         v.type = UnifyBranch(a.type, b.type, at, wantvalue);
-    } else if (IntConsts(a, alo, ahi) && IntConsts(b, blo, bhi)) {
+    } else if (FlexConsts(a, alo, ahi) && FlexConsts(b, blo, bhi)) {
         // The construct no longer says which named constants it holds.
         RelyOnNamed(a, at);
         RelyOnNamed(b, at);
         v.type = TypeEq(a.type, b.type) ? a.type : ast.inttypes[IS_I64];
-        v.litint = true;
+        v.flexint = a.flexint || b.flexint;
+        v.litint = !v.flexint;
         v.litlo = std::min(alo, blo);
         v.lithi = std::max(ahi, bhi);
-        v.nonneg = v.litlo >= 0;
+        v.nonneg = v.litint && v.litlo >= 0;
     } else if (fltlit(a) && fltlit(b) && (LitFloat(a) || LitFloat(b))) {
         v.type = !LitFloat(a) ? b.type : !LitFloat(b) ? a.type
                                         : UnifyBranch(a.type, b.type, at, wantvalue);
@@ -1399,9 +1402,10 @@ inline Val TypeCheck::TempCopy(Val v) {
     return v;
 }
 
-// A construct whose value settled on the numeric type t (§6.3, §6.4): each
+// A construct whose value settled on the type t (§6.3, §6.4): each
 // branch's value takes it, and each break's that gives the construct one,
-// down through the constructs nested as branches.
+// down through the constructs nested as branches. So does the value of a
+// block that the call x runs (§7.6).
 inline void TypeCheck::RetypeBranches(Node *x, TypeExpr *t) {
     auto block = [&](Block *b) {
         if (!b || !b->tail || !b->exprtype || b->exprtype->kind == TY_VOID) return;
@@ -1421,6 +1425,8 @@ inline void TypeCheck::RetypeBranches(Node *x, TypeExpr *t) {
         if (i->elseb) RetypeBranch(i->elseb, t);
     } else if (auto m = Is<MatchExpr>(x)) {
         for (auto &arm : m->arms) RetypeBranch(arm.body, t);
+    } else if (auto c = Is<Call>(x)) {
+        block(c->fvbody);
     }
 }
 
@@ -1433,7 +1439,7 @@ inline void TypeCheck::RetypeBranches(Node *x, TypeExpr *t) {
 inline void TypeCheck::RetypeBranch(Node *&n, TypeExpr *t) {
     if (!n || !n->exprtype || n->exprtype->kind == TY_VOID) return;   // It diverges.
     if (Is<Block>(n) || Is<EarlyBlock>(n) || Is<IfExpr>(n) || Is<MatchExpr>(n) ||
-        Is<LoopExpr>(n)) {
+        Is<LoopExpr>(n) || (Is<Call>(n) && Is<Call>(n)->fvbody)) {
         n->exprtype = t;
         RetypeBranches(n, t);
         return;
@@ -1442,7 +1448,7 @@ inline void TypeCheck::RetypeBranch(Node *&n, TypeExpr *t) {
     if (TypeEq(nt, t)) return;
     auto b = Is<Binary>(n);
     auto u = Is<Unary>(n);
-    if (Is<NullLit>(n) && IsIndexOpt(t)) n->exprtype = t;
+    if (Is<NullLit>(n)) n->exprtype = t;
     else if (IsIntT(nt) && t->kind == TY_FLT) ToFloat(n, nt, t);
     else if (IsIntT(t) && ((b && b->flexint) || (u && u->flexint))) RetypeFlexInt(n, t);
     else if (IsIntT(nt) && IsIntT(t) && !ImplicitInt(nt->intstorage, t->intstorage))
@@ -1925,6 +1931,9 @@ inline Val TypeCheck::CheckEarlyBlock(EarlyBlock *x, TypeExpr *expected, bool wa
     if (!wantvalue) return VoidVal();
     CheckBranchRoot(v, CurDepth(), x->body->tail, "block");
     if (sc.breaktype) CheckBranchRoot(sc.breakvalue, CurDepth(), x, "block");
+    // The tail exits the block with a value as `break E` does (§6.4).
+    if (sc.valuelessbreak && v.type && v.type->kind != TY_VOID)
+        Error(x, "this construct mixes valueless and valued breaks");
     Val r = sc.breaktype ? JoinBranches(v, v.type != nullptr, sc.breakvalue, true, x, wantvalue,
                                         onjoin) : v;
     if (!r.type) r.type = ast.voidtype;
@@ -2403,7 +2412,8 @@ inline void TypeCheck::CheckBreak(Break *b) {
         // construct's value judges it.
         auto be = scopes[si].breakexpected;
         auto prior = scopes[si].breakvalue;
-        auto agree = scopes[si].breaktype && !prior.joinslice && !prior.litint && !prior.litfloat;
+        auto agree = scopes[si].breaktype && !prior.joinslice && !prior.litint &&
+                     !prior.flexint && !prior.litfloat;
         auto expected = agree ? prior.type : be;
         auto unstored = agree && CopiesBranch(be) && IsRefOrSlice(expected);
         Val v;
@@ -2424,9 +2434,10 @@ inline void TypeCheck::CheckBreak(Break *b) {
         Val exit;
         exit.SetProv(v);
         exit.type = v.type;
-        if (IntConsts(v, exit.litlo, exit.lithi)) {
-            exit.litint = true;
-            exit.nonneg = exit.litlo >= 0;
+        if (FlexConsts(v, exit.litlo, exit.lithi)) {
+            exit.flexint = v.flexint;
+            exit.litint = !v.flexint;
+            exit.nonneg = exit.litint && exit.litlo >= 0;
         }
         exit.litfloat = LitFloat(v);
         exit.constfrom = v.constfrom;
@@ -2814,6 +2825,13 @@ inline void TypeCheck::CheckDefers() {
             if (ClassOf(sp->rets[j]) != SC_FIXED)
                 if (auto v = goose::NamedResultOf(sp->body, sp->sf, sp->rets.size(), j))
                     named.push_back(v);
+        // The defers may change any other local once a return has copied it,
+        // so none becomes a named result by what the optimizer removes.
+        for (auto st : sp->body->stmts)
+            if (auto vd = Is<VarDecl>(st))
+                for (auto d : vd->defs)
+                    d->neverresult = d->type && ClassOf(d->type) != SC_FIXED &&
+                                     find(named.begin(), named.end(), d) == named.end();
         function<void(Node *)> walk = [&](Node *n) {
             if (!n) return;
             if (auto d = Is<Defer>(n)) {
@@ -2853,8 +2871,10 @@ inline void TypeCheck::CheckDefers() {
                             work.pop_back();
                             for (auto c : x->components)
                                 if (c && seen.insert(c).second) work.push_back(c);
-                            auto &r = x->type && IsRefOrSlice(x->type) ? (const Roots &)x->ref
-                                                                       : x->contents;
+                            // A root struct's field is never bound: its
+                            // contents say where its own reference points.
+                            auto bound = x->type && IsRefOrSlice(x->type) && !x->componentowner;
+                            auto &r = bound ? (const Roots &)x->ref : x->contents;
                             for (auto &a : r.alts) {
                                 if (!a.root) continue;
                                 auto owner = a.root->componentowner ? a.root->componentowner
@@ -2904,7 +2924,11 @@ inline void TypeCheck::CheckStmtExpr(Node *n) {
     if (auto x = Is<LoopExpr>(n)) { CheckLoop(x, nullptr, false); n->exprtype = ast.voidtype; return; }
     // A linear value the statement made and nothing took is dropped with it.
     auto fresh = cur.linearfresh.size();
-    NoUntypedEmptyArray(CheckValue(n, nullptr), n, "a statement");
+    auto v = CheckValue(n, nullptr);
+    if (v.type->kind == TY_FN)
+        Error(n, cat("the function value ", ExprStr(n), " is named here but not called: write ",
+                     ExprStr(n), "(...) to call it (§7.6)"));
+    NoUntypedEmptyArray(v, n, "a statement");
     NoLinearDropped(fresh);
 }
 
@@ -2976,7 +3000,7 @@ inline void TypeCheck::CheckVarDecl(VarDecl *vd, bool global) {
             if (IsPendingArray(t)) pendingpools[t] = d;
         }
         if (!global) {
-            CheckCycleInit(d, fi, calls);
+            CheckCycleInit(d->type, cat("local ", d->name), fi, calls);
             vars.push_back(d);
             for (auto c : d->components) if (c) vars.push_back(c);
             GuardLinearArrays(vd, d);
@@ -3219,15 +3243,16 @@ inline void TypeCheck::CheckBindingRoot(VarDef *d, const Val &v, Node *at) {
     }
 }
 
-// A non-fixed-size local is built where it is stored (§4.3), so its data
-// stack is taken before its initializer runs: a call into the recursive
+// A non-fixed-size local is built where it is stored (§4.3), and a by-value
+// argument in its parameter's slot (§7.2), so `var`, one of type t, has its
+// data stack taken before its initializer runs: a call into the recursive
 // cycle of frame fi there (JoinCycle counts them) keeps that stack across
 // the call, as one in the local's scope does (§7.8).
-inline void TypeCheck::CheckCycleInit(VarDef *d, int fi, int calls) {
-    if (frames[fi].cyclecalls == calls || !NeedsCycleStack(d->type)) return;
+inline void TypeCheck::CheckCycleInit(TypeExpr *t, const string &var, int fi, int calls) {
+    if (frames[fi].cyclecalls == calls || !NeedsCycleStack(t)) return;
     Error(frames[fi].cyclecall,
           cat(FrameFnName(fi), " calls into its recursive cycle while initializing "
-              "non-fixed-size local ", d->name, ", which is built in place (§7.8)"));
+              "non-fixed-size ", var, ", which is built in place (§7.8)"));
 }
 
 // §4.4: which lvalues accept `=` after construction.
@@ -3388,6 +3413,11 @@ inline void TypeCheck::CheckAssign(Assign *a) {
     } else {
         arr = nullptr;
     }
+    if (IsArrayKind(target, A_LIMITED) && (!lv.var || lv.var->assigned)) {
+        Roots at = lv;
+        if (lv.var) at.Set(lv.var, true);
+        NoteGrow(a, at, cat("assign ", ExprStr(a->lval)), target);
+    }
     auto killat = storeevents.size();
     auto v = CheckAssignedValue(a, target, arr, built,
                                 Dest(lv, lv.var && IsRefOrSlice(target), lv.reached));
@@ -3523,6 +3553,7 @@ inline void TypeCheck::PointeeAssign(Assign *a, LVal &lv, const LVal &at) {
     if (arr && arr->arr->akind == A_GROW) GrowOnlyAssignKnown(a, built, arr == pt);
     Dest dest(at, false, at.reached);
     dest.slot = pt->kind == TY_SLICE;
+    if (IsArrayKind(pt, A_LIMITED)) NoteGrow(a, at, cat("assign ", ExprStr(a->lval)), pt);
     auto killat = storeevents.size();
     auto v = CheckAssignedValue(a, pt, arr, built, dest);
     LinearAssign(a, at, pt);
@@ -4345,9 +4376,9 @@ inline void TypeCheck::NoteOuterLoads(const Roots &r) {
 }
 
 // Everything a function comes to by loading references out of what `held`
-// names, and out of what those hold in turn: a holder's contents, the
-// slice a slice variable is bound to, on to where no record says more and
-// the root stands as a bound (HeldAt).
+// names, and out of what those hold in turn: a holder's contents, those of
+// a root struct's fields, the slice a slice variable is bound to, on to
+// where no record says more and the root stands as a bound (HeldInAll).
 inline Roots TypeCheck::ReachHeld(const Roots &held, bool distinct) {
     vector<RootAlt> work(held.alts.begin(), held.alts.end());
     set<VarDef *> seen;
@@ -4375,7 +4406,7 @@ inline Roots TypeCheck::ReachHeld(const Roots &held, bool distinct) {
                 for (auto &n : r->contents.alts) work.push_back(n);
             }
         }
-        if (r->type && IsRefOrSlice(r->type)) {
+        if (r->type && IsRefOrSlice(r->type) && !r->componentowner) {
             if (r->refrootknown)
                 for (auto &n : RefProvOf(r).alts) work.push_back(n);
             continue;
@@ -4383,7 +4414,7 @@ inline Roots TypeCheck::ReachHeld(const Roots &held, bool distinct) {
         if (r->type && !HoldsPlainRef(r->type)) continue;
         Roots at;
         at.Set(r, true);
-        for (auto &n : HeldAt(at).alts) work.push_back(n);
+        for (auto &n : HeldInAll(at).alts) work.push_back(n);
     }
     return reach;
 }
@@ -4494,7 +4525,7 @@ inline void TypeCheck::NoteHeldArgs(FnSpec *spec, vector<Val> &argvals, Node *ca
         } else {
             of = PointeeOf(pt);
             if (!of || (!HoldsPlainRef(of) && !HoldsRelRef(of))) continue;
-            held = HeldAt(argvals[p]);
+            held = HeldInAll(argvals[p]);
             // A self-relative reference leads into the storage it lies in.
             if (HoldsRelRef(of)) held.Add(Bounds(argvals[p]));
             else loadonly = true;

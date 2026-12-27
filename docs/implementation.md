@@ -427,7 +427,7 @@ node's end. The related lines show the instantiation chain
 end where that is on the same line, and the related lines.
 
 A `CompileError` carries both the text and the data (several diagnostics
-for a `checkfree` function's kept checks, `BCE::CheckfreeError`), and ends
+for a `checkfree` function's kept checks, `BCE::ClaimError`), and ends
 the compile where it is thrown. Some errors do not end the compile: the
 parser's, per statement and declaration (above), and the checker's, per
 root (§3.1). These are reported as they are found (`Ast::Report`) and
@@ -1737,7 +1737,9 @@ written in) is on that variable's own record. Where the value is rooted at
 a class of the body being called (the nested function's own, or that of
 the function a function value is handed to), the call maps the event onto
 its arguments in place (`ApplyCalleeStores`), and maps the variable's
-`contents` with it. The class means nothing once the activation has ended,
+`contents` with it, which is also where a root struct's field of a reference
+or slice type keeps what it points at (`VarDef::componentowner`), not in
+its `ref`. The class means nothing once the activation has ended,
 and a merge or a copy of the variable holds what the call passed. What the
 call passed is marked where it is one of the views that the storage of a
 class of the caller's holds (`AddContents`). No class of the callee's is
@@ -3809,6 +3811,15 @@ nested functions. The typechecker does nothing else with it: what runs
 inside a `checkfree` function, its callees and blocks included, is judged
 by the bounds-check pass after inlining (§5.11).
 
+A `requires` clause (spec §7.17) is parsed after the results, as an `if`'s
+condition is (no struct literal, so the body's `{` ends it). The function
+keeps it whole as written (`SFunction::clause`), for the dump and for a
+hover. What checks it is an `assert` per conjunct, which the parser puts
+ahead of the body's first statement (`RequireAtEntry`), each naming its
+conjunct (`Call::req`, a `Requirement`). They are cloned and checked with the
+body. `CheckRequirement` then allows only what the analysis can read at a
+call (§5.15). The dump leaves these `assert`s out.
+
 ### 3.14 Arithmetic, constants, and the rest
 
 `UnifyNumeric` (§6.1) unifies operands:
@@ -4531,7 +4542,9 @@ compare literals and parameters the body never assigns (`GuardOK`): such a
 test gives the same answer at both points and cannot abort. `s1`, `s3` and
 `e` may not return, jump out, call into the cycle or call a function that
 may `return ... from` this one, whose copy would leave the caller's frame.
-Neither form applies to mutual recursion, or to a self-call whose array
+The checks of the function's `requires` clause, which come first in the body,
+are copied ahead of `c` in the leading form (`basereqs`) and are part of `s1`
+in the guarded one. Neither form applies to mutual recursion, or to a self-call whose array
 result is passed where a slice is expected: the array has to outlive the
 `if`, and each arm would build it in a scope of its own.
 
@@ -4542,7 +4555,10 @@ specialization returning one machine integer, whose tail returns are
 one associative operator (`+ * & | ^`), becomes `var acc = identity; loop {
 ... }`. Each tail call turns into `acc op= E`, rebindings of the parameters
 (all at once through temporaries when several change) and `continue`;
-every other return folds `acc` in. Self-calls in non-tail position stay
+every other return folds `acc` in. The checks of a `requires` clause stay ahead of the loop, and
+each step repeats them for the values it rebinds; a copy at the head of the
+loop, which checks nothing, is the fact for each iteration (`CopyReqs`).
+Self-calls in non-tail position stay
 calls, so `1 + check(l) + check(r)` loses its right spine only. Parameters
 must be rebindable (scalars, or plain non-fat, non-pool, non-relative
 references whose new value points outside the activation). Tails inside
@@ -4655,6 +4671,16 @@ length at the place that the field's `.len` names, however the use
 converted the field (`BoundLenOf`). A slice bound to a whole variable or
 field declared as such a limited array is stated to be no longer than `k`
 at its declaration (`DeclCap`).
+
+The length of a fixed array is the constant its type says, also where the use
+converted the array to a slice (`DeclLen`).
+
+A path that starts at an immutable reference to a struct starts at what that
+was bound to instead, where it is a variable or a field reached through no
+stored reference (`BoundStruct`): `let r = g;` makes `r.items` and `g.items`
+one place, and so does the parameter of an inlined call that was passed `g`. A struct
+copied by value has its own places, whose lengths are stated to be the
+original's at the copy (`CopiedLens`).
 
 ### 5.2 Bases and generations
 
@@ -4886,14 +4912,30 @@ first.
 `CondFacts` adds the comparison of an `if`, `while`, `assert` or
 short-circuit operand (both senses, through `!`, `&&` and `||`), and an
 integer `match` arm's range (the hull of a listed arm's values and ranges).
+The arms after that one run for none of its values, which bounds the integer
+where they are at an end of what it can be (`StateOutside`): after `0 =>`, a
+length is at least one.
 It also adds a `for` header's bounds, `0 <= i < n`: against the snapshots
 taken at loop entry for ranges and counts, and against the re-read length
-for arrays and slices. A `!=` alone bounds nothing, but it is strict
-against a side that the facts already order: past
-`if xs.len == 0 { return; }` the length is at least one. A condition that
-itself changed tracked state (through a mutating call inside it) adds
-nothing (`HasKillEffects`), since the comparison ran against pre-kill
-values. Changes to locals that the condition declares itself, such as the
+for arrays and slices. Without an index variable, `n` is still at least one
+in the body.
+
+`Flow::excluded` remembers `x != y + c` even when neither side is known
+to be the greater. `StateOutside` makes an existing bound strict and
+`AddFactB` does the same for one learned later. Thus `n != 0` and `n >= 0`
+give `n > 0` in either order. The bases carry their generations, as for
+bounds. `ShiftCore` moves an excluded difference exactly or drops it,
+`Meet` keeps the exclusions common to both paths, and the list has its own
+`MAXFACTS` limit. To prove a disequality through copies, such as the locals
+an inlined call binds, `CondProven` temporarily assumes equality.
+`Infeasible` checks for a negative cycle or a pair of paths forcing a
+difference that the flow excludes. A comparison query needs the exact
+offset difference. Rounding a negative edge up to the fact limit weakens
+what is stated, but doing that to a query could prove too much.
+
+A condition that itself changed tracked state (through a mutating call
+inside it) adds nothing (`HasKillEffects`), since the comparison ran against
+pre-kill values. Changes to locals that the condition declares itself, such as the
 parameter of a predicate inlined into it, do not count, since its
 comparisons cannot name them.
 
@@ -5216,7 +5258,7 @@ bound, and, for an index of another array, the length relation an `assert`
 would state. Outside a `checkfree` function's own lines the message names
 the chain of calls, and the function whose lines hold the check where that
 is another (a block, or what was inlined; `fnspans`). The driver reports
-them all as errors (`CheckfreeError`). Under
+them all as errors (`ClaimError`). Under
 `--no-bce` nothing is judged, and the driver warns about that where the
 program has a `checkfree` function outside the standard library.
 
@@ -5299,6 +5341,93 @@ an expression, `Inliner::Cp` keeps the first specialization's id in
 unwraps the entire call to a single expression. `Claims::At` and
 `CodeGen::MayAbort` use it for checks outside a function's source span,
 falling back to the enclosing body for code that was never inlined.
+
+### 5.15 `requires` clauses
+
+A clause (spec §7.17) is judged at each call in the judging walk.
+`CallMeets` runs after the arguments, where the callee would read them, and
+reads the callee's checked conjuncts with `CondProven` in the caller's state.
+`AtCall` puts the arguments in the place of the parameters while it does:
+an integer parameter is the term sampled when its argument was evaluated, a
+parameter's `.len` the length of the array passed, and a field path goes on
+through the argument (`PlaceOf`). Where a later argument moved a base, the
+parameters are unknown. A captured variable stands for the copy the call
+passes in its place (`Call::fvremap`), and the variant a case function takes
+gives no field paths, since the variants of an enum number their fields alike.
+Each conjunct is judged with the ones before it as facts. `MarkCall` names
+what the callee's clause reads in the prescan of the caller, whose text need
+not mention it: a kill reaches only the variables and places that have been
+named. Derived terms are remembered by node, and the
+clause's nodes are read at many calls, so the memo (`derived`) is set aside.
+After the call the caller retains the facts about what the call left
+unchanged.
+
+The analysis keeps the facts it can express about the terms of the
+clause. For example, two evaluations of `n % 2` have separate temporary
+bases, each in `[0, 1]`. Establishing that one is zero says nothing about
+the other in this representation. Reusing such a proof later would need
+to identify the same typed operation on the same values after argument
+substitution, including the widths of intermediate operations. A name
+alone can stand for a new value after a write through an alias, and a
+shift in place can change a value without changing its generation.
+The language leaves room to recognize more such equalities without
+changing clause syntax or how a remaining check runs.
+
+A call that was inlined has the conjuncts at the head of its copy.
+`Optimizer::RequireAt` gives each copy a `Requirement` of its own with the
+call's line and the condition as that call states it (`RequirementText`),
+since no node of the call is left to say so; a tail call that became a
+loop's step (§4) is treated the same. `JudgeRequirement` counts them for the
+function that wrote the call. The conjuncts do not count toward the size the
+inliner weighs, so declaring one changes no inlining.
+
+`SettleClauses` drops a check at the head of a body where the entry facts
+prove it, or where each call established it and no call is unknown
+(`CallsJudged`: program startup, an export, a thread, a print's overload). A call within a
+recursive cycle counts like another. It was judged with the clause as a fact
+of the body that makes it. The first call to break the clause would need a
+body entered with the clause broken before it.
+
+`RefuteAll` finds the calls that can only fail. It is a pass of its own ahead
+of the optimizer, since an error in a function must depend neither on what
+its callers pass nor on what was inlined, propagated or dropped as dead, and
+it costs nothing in a program without a clause. It takes the effects of what
+the bodies with such a call reach, and walks each of those bodies as
+`RunSpec` does, with no entry facts: once to record its own invariants, then
+in `M_REFUTE`, which judges no check. A call is reported where a conjunct is
+provably false and the facts do not contradict one another (`Infeasible`).
+They do in code no execution reaches: the branch a generic's constant rules
+out, the body of a loop over nothing, what follows a call that never returns
+(`Call::NeverReturns`). Two constants that compare otherwise than a condition
+says are stated as a contradiction (`Never`), which the domain has no edge
+for. That sets `Flow::dead` too, which no evicted fact takes back, which a
+join drops in favor of the other flow, and which the body of a `defer`, a
+function value or a fill starts from (`Afresh`), knowing nothing else. A
+condition that is a `let` bool states what its initializer does, where that
+reads only variables that never change (`fixedconds`). Each such binding is
+expanded once per condition, however many paths reach it. A leading
+`if` that already makes a loop break or return on entry is tested before
+the loop body's writes can invalidate the initial values (`ExitsOnEntry`).
+
+`refuted` keeps the call and the specialization that made it. Each
+specialization and each compile-time expansion has its own verdict.
+Only a single dispatch needs every possible target to fail.
+`RefuseRefuted` reports each failure for which `Reached` finds a path
+through the callers. `livecalls` records one feasible call per target in
+each body, including the global initializers. Other callers are walked
+in `M_REFUTE` on demand. The path supplies the instantiation trace and
+the expanded nodes supply the expansion trace. The analysis uses no
+facts from the path about the values passed to ordinary parameters.
+
+The conjuncts a call leaves open in `checkfree` code are errors
+(`RefuseOpen`), with the chain of calls a kept check has. `siteverdicts` has
+every judgement for the report (`Claims::Called`), which lists a clause at
+its calls. The optimizer notes the conjuncts it folds away at an inlined call
+(`Ast::foldedreqs`), which hold. `--bce-test` verifies `// requires:met` and `// requires:open` on
+the line of a call; what is left of the check at entry is `abort:keep` or
+`abort:elide` on the clause's own line. The language server runs the
+optimizer and this pass for a program with a clause of its own, as it does
+for one with a `checkfree` function.
 
 ---
 
@@ -6858,7 +6987,8 @@ A marked loop (spec §11.3, `ForLoop::par`) is checked by the rules in
   arguments hold is judged where the call is checked (`NoteHeldArgs`, from
   `GetOrCreateSpec`): a holder's contents, a view's (`Val::held`), and for
   a reference or slice whose pointee holds references what lies there
-  (`HeldAt`) are read at the call where captured, and where the callee
+  (`HeldInAll`: `HeldAt`, and for a root struct what each of its fields'
+  own records say) are read at the call where captured, and where the callee
   writes that class (any write for a holder or a view, a `classloadwrites`
   one for a reference it may also write directly) the call is refused once
   the body is checked (`ParBody::heldargs`), unless every slot the

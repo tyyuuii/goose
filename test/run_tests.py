@@ -91,6 +91,7 @@ import time
 import traceback
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
@@ -132,10 +133,21 @@ def xfail_marker(path):
     return parse_xfail(first_line(path))
 
 
-def stdout_xfail_levels(stage):
-    """The levels a `stdout-O1,O2` stage names, or None for another stage."""
-    match = re.fullmatch(r"stdout-(O[012](?:,O[012])*)", stage)
-    return frozenset(level[1] for level in match[1].split(",")) if match else None
+class RunXfail(NamedTuple):
+    """A known wrong outcome of a run: `kind` "stdout" for a program that ends
+    normally after printing the line `known`, "abort" for one that aborts with
+    the message `known`, at each of `levels`."""
+    kind: str
+    levels: frozenset
+    known: str
+
+
+def run_xfail(marker):
+    """The RunXfail of a `stdout-O1,O2` or `abort-O1,O2` marker, or None for
+    another one."""
+    match = marker and re.fullmatch(r"(stdout|abort)-(O[012](?:,O[012])*)", marker[0])
+    return RunXfail(match[1], frozenset(level[1] for level in match[2].split(",")),
+                    marker[1]) if match else None
 
 
 def debug_fixture(f, line):
@@ -146,16 +158,16 @@ def debug_fixture(f, line):
 
 def fixture_levels(levels, line):
     """Selected optimizer regressions exercise O1 as well as the profile levels,
-    and a known incorrect output also runs at every level its marker names."""
+    and a known wrong outcome also runs at every level its marker names."""
     extra = {"1"} if "all-levels" in line else set()
-    marker = parse_xfail(line)
-    if marker and (known := stdout_xfail_levels(marker[0])):
-        extra |= known
+    if known := run_xfail(parse_xfail(line)):
+        extra |= known.levels
     return tuple(sorted(set(levels) | extra)) if extra else levels
 
 
 def has_bce_annotations(f):
-    return bool(re.search(r"//\s*bce:(?:elide|keep)\b", f.read_text(encoding="utf-8")))
+    return bool(re.search(r"//\s*(?:bce:(?:elide|keep)|requires:(?:met|open))\b",
+                          f.read_text(encoding="utf-8")))
 
 
 def front_args(line, bce):
@@ -383,7 +395,7 @@ class Runner:
         # number of files and jobs.
         self.batch = 0
         self.fronts = {}
-        self.xfail_outputs = {}
+        self.run_xfails = {}
         # Slots shown before any section print as they are.
         self.sections = [(None, [])]
         self.gpulock = None
@@ -623,50 +635,123 @@ class Runner:
         return out
 
     def check_stderr(self, name, label, err, required=False):
-        stderr_file = HERE / "expected" / f"{name}.stderr"
-        if required and not stderr_file.exists():
+        markers = self.stderr_markers(name)
+        if required and markers is None:
             self.fail(f"missing expected-stderr {label}")
             return False
-        if stderr_file.exists():
-            markers = [line.strip() for line in tc.decode(stderr_file.read_bytes()).splitlines()
-                       if line.strip()]
-            if not markers or any(marker not in err for marker in markers):
-                self.fail(f"expected-stderr {label}", err)
-                return False
+        if markers is not None and (not markers or any(marker not in err for marker in markers)):
+            self.fail(f"expected-stderr {label}", err)
+            return False
         return True
 
-    def check_stdout(self, name, label, out, known=None):
+    def stderr_markers(self, name):
+        """The lines of the fixture's .stderr file, or None where it has none."""
+        stderr_file = HERE / "expected" / f"{name}.stderr"
+        if not stderr_file.exists():
+            return None
+        return [line.strip() for line in tc.decode(stderr_file.read_bytes()).splitlines()
+                if line.strip()]
+
+    def check_stdout(self, name, label, out):
         expfile = HERE / "expected" / f"{name}.out"
         if not expfile.exists():
             self.fail(f"missing expected-output {label}")
             return False
         want = joined(tc.decode(expfile.read_bytes()))
         if joined(out) == want:
-            if known is not None:
-                self.fail(f"XPASS {label}: remove the xfail marker")
-                return False
-            return True
-        if known is not None and out.removesuffix("\n") == known:
-            self.ok(f"XFAIL {label}")
             return True
         self.fail(f"expected-output {label}", f"--- got:\n{out}\n--- want:\n{want}")
         return False
 
     def check_outputs(self, f, label, runs):
         """Report one outcome for this backend after checking its optimization levels."""
-        marker = self.xfail_outputs.get(f)
-        if marker is not None:
-            known_levels, known = marker
+        if f in self.run_xfails:
+            # The levels its marker names are not among them (known_run).
             for level in sorted(runs):
-                if level not in known_levels and not self.check_stdout(
-                        f.stem, f"{label} -O{level} {f.name}", runs[level]):
-                    return
-            for level in sorted(known_levels & runs.keys()):
-                self.check_stdout(f.stem, f"{label} -O{level} {f.name}", runs[level], known=known)
+                self.check_stdout(f.stem, f"{label} -O{level} {f.name}", runs[level])
         elif len({joined(out) for out in runs.values()}) != 1:
             self.fail(f"{label}-output-differs-by-O {f.name}")
         elif self.check_stdout(f.stem, f"{label} {f.name}", runs["2"]):
             self.ok(f"{'cgen+run' if label == 'cgen' else label} {f.name}")
+
+    def known_run(self, f, level, label, code, out, err):
+        """Judge a run at a level that its fixture's marker names, and return
+        whether it is one. The recorded outcome is an expected failure; the
+        intended one fails the suite, and so does any other."""
+        xfail = self.run_xfails.get(f)
+        if not xfail or level not in xfail.levels:
+            return False
+        name, label = f.stem, f"{label} -O{level} {f.name}"
+        aborts = (HERE / "expected" / f"{name}.aborts").exists()
+        expfile = HERE / "expected" / f"{name}.out"
+        want = joined(tc.decode(expfile.read_bytes())) if expfile.exists() else None
+        markers = self.stderr_markers(name)
+        printed, reported = joined(out) == want, all(m in err for m in markers or [])
+        if xfail.kind == "stdout":
+            known = code == 0 and out.removesuffix("\n") == xfail.known and (aborts or reported)
+        else:
+            # The source location after the message may have parentheses in its path.
+            location = r"(?: \((?:[^()]|\([^()]*\))*:\d+\))?"
+            known = aborts and code != 0 and printed and re.search(
+                rf"^goose runtime error: {re.escape(xfail.known)}{location}$", err, re.M)
+        if tc.sanitizer_failure(err):
+            self.fail(f"sanitizer {label}", err)
+        elif want is None:
+            self.fail(f"missing expected-output {label}")
+        elif not markers and (aborts or markers is not None):
+            self.fail(f"missing expected-stderr {label}")
+        elif printed and reported and (code != 0) == aborts:
+            self.fail(f"XPASS {label}: remove the xfail marker")
+        elif known:
+            self.ok(f"XFAIL {label}")
+        else:
+            self.fail(f"unexpected failure {label} (exit {code})",
+                      f"--- got:\n{out}{err}\n--- want:\n{want}")
+        return True
+
+    def known_invalid_c(self, f):
+        """A fixture that typechecks, but whose C no C compiler here accepts,
+        at -O0 and at -O2. A goose built with assertions or UBSan may stop at
+        one of their checks in the C generator instead, which counts as the
+        same failure; any other error or crash of goose does not."""
+        code, out, err = self.goose("--roundtrip", "--check", f)
+        if code != 0 or not re.search(r"^roundtrip ok:.*^typechecked ok:", out + err, re.M | re.S):
+            self.fail(f"typecheck {f.name}", out + err)
+            return
+        if not self.check_warnings(f, out, err):
+            return
+        for level in ("0", "2"):
+            label = f"invalid-c -O{level} {f.name}"
+            cfile = self.gendir / f"{f.stem}-xfail-O{level}.c"
+            cfile.unlink(missing_ok=True)
+            code, out, err = tc.run_capture(self.goose_argv([f"-O{level}", "-o", cfile, f]))
+            if code != 0 and any(re.search(r"\bcodegen\w*\.(?:h|cpp)\b", line) and
+                                 re.search("Assertion|: runtime error: ", line)
+                                 for line in err.splitlines()):
+                self.ok(f"XFAIL {label}")
+                continue
+            if code != 0 or tc.sanitizer_failure(err) or not cfile.is_file():
+                self.fail(f"unexpected failure {label} (exit {code})", out + err)
+                continue
+            accepts = {}
+            if self.cc:
+                accepts["cc"] = self.cc.compile_object(cfile, cfile.with_suffix(".o"),
+                                                       opt=self.build_options(level)[0],
+                                                       extra=self.extra)
+            if self.jit and all(self.native[m] for m in native_modules(f, self.native)):
+                code, out, err = self.goose(f"-O{level}", "--jit", f)
+                if code == 0 or tc.JIT_UNSUPPORTED not in err:
+                    rejected = code == 1 and re.search(f"^{tc.JIT_BAD_C}$", err, re.M)
+                    accepts["jit"] = not rejected, out + err
+            rejecting = [name for name, (ok, _) in accepts.items() if not ok]
+            if not accepts:
+                self.say(f"skip {label} (no C compiler found or --nocgen)")
+            elif not rejecting:
+                self.fail(f"XPASS {label}: remove the xfail marker")
+            elif len(rejecting) < len(accepts):
+                self.fail(f"only {rejecting[0]} rejects {label}", accepts[rejecting[0]][1])
+            else:
+                self.ok(f"XFAIL {label}")
 
     def known_compile_failure(self, f, stage, detail):
         """Check the failing compiler phase without scheduling dependent builds or runs."""
@@ -972,6 +1057,8 @@ class Runner:
                         res.nativeskips.append(f.name)
                         bad = True
                         break
+                    if self.known_run(f, ol, "cgen", code, out, err):
+                        continue
                     out = self.check_run(name, f"-O{ol} {f.name}", code, out, err)
                     if out is None:
                         bad = True
@@ -1019,6 +1106,8 @@ class Runner:
                         (code != 0 and (tc.NO_TOOLCHAIN in err or tc.NO_CMAKE in err)):
                     res.nativeskips.append(f.name)
                     return
+                if self.known_run(f, ol, "jit", code, out, err):
+                    continue
                 out = self.check_run(name, f"jit -O{ol} {f.name}", code, out, err)
                 if out is None:
                     bad = True
@@ -1666,10 +1755,10 @@ def main():
         if marker is None:
             continue
         stage, detail = marker
-        if stage in ("typecheck", "codegen") and detail:
+        if stage in ("typecheck", "codegen") and detail or marker == ("invalid-c", ""):
             compile_failures[f] = marker
-        elif (known := stdout_xfail_levels(stage)) and detail:
-            r.xfail_outputs[f] = (known, detail)
+        elif (known := run_xfail(marker)) and detail:
+            r.run_xfails[f] = known
         else:
             ap.error(f"invalid xfail marker in {f}")
     tests = [f for f in tests if f not in compile_failures]
@@ -1759,7 +1848,26 @@ def main():
         else:
             r.ok(f"cgen+run -O{ol} {f.name}")
 
-    deep = [r.task(call_chain_checks), r.task(call_chain_too_deep)]
+    # Each binding shares both operands. Expanding every path through
+    # them would visit the first comparison 2**64 times.
+    def shared_conditions():
+        f = deepdir / "shared_conditions.goose"
+        lets = "".join(f"    let b{i+1} = b{i} && b{i};\n" for i in range(64))
+        tc.write_text(f, "fn pos(n: i64) requires n > 0 { print(n); }\n"
+                         "fn main() {\n    let b0 = 1 > 2;\n" + lets +
+                         "    if b64 { pos(0); }\n}\n")
+        try:
+            argv = r.goose_argv(("-O0", "--check", f))
+            code, out, err = r.screened(f, tc.run_capture(argv, timeout=30))
+        except subprocess.TimeoutExpired:
+            r.fail(f"typecheck {f.name}", "timed out expanding shared conditions")
+            return
+        if code:
+            r.fail(f"typecheck {f.name}", out + err)
+        else:
+            r.ok(f"typecheck {f.name}")
+
+    deep = [r.task(call_chain_checks), r.task(call_chain_too_deep), r.task(shared_conditions)]
     deep += [r.task(guard_runs_level, ol) for ol in (r.levels if cc else ())]
 
     # The fixtures' parse, roundtrip and typecheck runs, in batches by their
@@ -1865,6 +1973,17 @@ def main():
             r.ok(f"abandoned-accumulator {lvl}")
     for lvl in ("-O0", "-O1", "-O2"):
         r.show_task(abandoned_accumulator, lvl)
+
+    def requires_loops():
+        code, out, err = r.goose("-O1", "--check", "--specs",
+                                 HERE / "optimizer" / "requires_recursion.goose")
+        loops = {m[1] for spec in out.split("// spec ")[1:]
+                 if (m := re.search(r"^fn (\w+)\(", spec, re.MULTILINE)) and "loop {" in spec}
+        if code or not {"sum", "drop"}.issubset(loops):
+            r.fail("requires in tail loops", out + err)
+        else:
+            r.ok("requires in tail loops")
+    r.show_task(requires_loops)
 
     # The data stack report (--stacks): a program with a worker, whose
     # first-line budget caps the workers at one, a recursive one whose
@@ -2000,6 +2119,47 @@ def main():
             r.ok("claims without BCE")
         else:
             r.fail("claims without BCE", out + err)
+
+        # A render can abort on the formatter's clause. A clause already
+        # proven at entry needs no check even in a checkfree render.
+        probe = gendir / "claims_render.goose"
+        tc.write_text(probe, """struct Item { n: i64 }
+struct Safe { n: i64 }
+fn format(out: u8[>..]&, x: Item) requires out.len > 0 { format(out, x.n); }
+fn format(out: u8[>..]&, x: Safe) requires out.len >= 0 { format(out, x.n); }
+checkfree fn safe(x: Safe) { print(x); }
+fn show(x: Item, xs: i64[:]) -> i64 { print(x); if xs.len == 0 { return 0; } xs[0] }
+fn main() { safe(Safe { n: 0 }); print(show(Item { n: 1 }, [1, 2])); }
+""")
+        code, out, err = r.goose("check", "--claims-json", probe)
+        try:
+            fns = {fn["name"]: fn for fn in json.loads(out)["functions"]}
+            good = (code == 0 and not fns["show"]["wouldHold"]
+                    and "requires" in fns["show"]["abortsInCalls"]
+                    and "requires" in fns["main"]["abortsInCalls"]
+                    and not fns["safe"]["abortsInCalls"])
+        except (ValueError, KeyError):
+            good = False
+        if good:
+            r.ok("claims across implicit format calls")
+        else:
+            r.fail("claims across implicit format calls", out + err)
+
+        probe = gendir / "claims_unchecked.goose"
+        tc.write_text(probe, """fn positive(n: i64) requires n > 0 { print(n); }
+fn main() { positive(-1); }
+""")
+        for level in ("-O0", "-O2"):
+            code, out, err = r.goose("check", level, "--claims-json", "--no-bce", probe)
+            try:
+                fns = {fn["name"]: fn for fn in json.loads(out)["functions"]}
+                good = code == 0 and "requires" in fns["main"]["abortsInCalls"]
+            except (ValueError, KeyError):
+                good = False
+            if good:
+                r.ok("requires without BCE " + level)
+            else:
+                r.fail("requires without BCE " + level, out + err)
 
         # Codegen checks an assignment even on a line with a proven push,
         # and checks a field default in the function that uses it.
@@ -3788,7 +3948,10 @@ fn main() { if k == 0 { print(wrap().b); } else { print(second().d.len, start.b)
 
     r.section("known compiler failures in positive fixtures")
     for f, (stage, detail) in compile_failures.items():
-        r.show_task(r.known_compile_failure, f, stage, detail)
+        if stage == "invalid-c":
+            r.show_task(r.known_invalid_c, f)
+        else:
+            r.show_task(r.known_compile_failure, f, stage, detail)
 
     # Recovery fixtures: several errors each, which the parser and the
     # checker go on past (docs/design/language_server.md §5 D), reported in

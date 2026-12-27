@@ -362,10 +362,12 @@ records the current compiler behavior.
 | `// xfail: accepts-invalid` | An `errors_tc/` fixture parses and typechecks successfully. |
 | `// xfail: typecheck <diagnostic>` | A positive fixture roundtrips, then the typechecker emits one error starting with this text. |
 | `// xfail: codegen <diagnostic>` | A positive fixture typechecks, then emitting C reports the specified codegen diagnostic at both -O0 and -O2. |
-| `// xfail: stdout-O<levels> <line>` | The program exits successfully and prints this single line at each listed level, for example `stdout-O1,O2`. A listed level is run even where the profile leaves it out. Its other tested levels use the ordinary expected output. |
+| `// xfail: invalid-c` | A positive fixture roundtrips and typechecks, but the C compiler and TinyCC, whichever of them the run uses, reject its C at both -O0 and -O2. A goose built with assertions or UBSan may stop at one of their checks in the C generator instead; any other crash of goose fails the suite. |
+| `// xfail: stdout-O<levels> <line>` | The program exits successfully and prints this single line at each listed level, for example `stdout-O1,O2`. A listed level is run even where the profile leaves it out. Its other tested levels use the ordinary expected output. For a fixture with an `.aborts` file, this records that the abort is missing. |
+| `// xfail: abort-O<levels> <message>` | The program prints its expected output and aborts, but with this message instead of the one in its `.stderr` file, at each listed level. Give the whole message, without the source location after it. |
 
 Use a diagnostic prefix long enough to identify the bug. Compile-time probes stop
-at the affected phase. A different failure still fails the suite. When the phase
+at the affected phase, except that TinyCC runs a program whose C it accepts. A different failure still fails the suite. When the phase
 succeeds as intended, the runner reports `XPASS` and fails the build. Remove the
 marker with the compiler fix to run the fixture normally. Each section counts
 expected failures (`XFAIL`) separately. Use `-v` to list them individually.
@@ -379,7 +381,7 @@ The runner checks more than exit status and runtime output:
 | `lexer_tokens.goose` | Exact token stream, including keyword classification, decoded literals and longest-match punctuation. |
 | Every positive Goose fixture | Successful parse, successful initial dump, identical dump/reparse/dump, and typechecking with exactly the warnings it declares, unless its first line contains `parse-only`. Parsing also resolves type names; dumping alone does not. |
 | First-line `dump-runtime` | Compile and execute the dumped source against the original output. `control_expression_dump.goose` uses this to check grouping semantics, which a stable dump alone cannot establish. |
-| Every fixture with `// bce:elide` or `// bce:keep` | Run `-O1 --check --bce-test`, including expected-abort regressions. Native/JIT O0 and O2 runs independently check behavior. |
+| Every fixture with `// bce:elide`, `// bce:keep`, `// requires:met` or `// requires:open` | Run `-O1 --check --bce-test`, including expected-abort regressions. Native/JIT O0 and O2 runs independently check behavior. |
 | `gfx_err_shader_syntax.goose`, `gfx_err_shader_part.goose` | Besides their markers, the error is reported at the program's line holding the offending GLSL. |
 | `gfx/probe.frag`, `gfx/probe_badset.frag` | `goose --compile-shader`, the shader compiler that every compiler has, with or without the gfx layer. `probe.frag` compiles, including its `#include` of `probe_common.glsl`, and reports its one sampler and its 32-byte uniform block. `probe_badset.frag`, which has a sampler outside the set that SDL_GPU gives a fragment shader's textures, is rejected with the rule it broke. |
 | Generated `call_chain.goose`, `call_chain_too_deep.goose` (`build/gen/<profile>/`) | A compile-time call path through 2000 distinct functions passes the check at `-O0` and runs through TinyCC. At `-O2`, where the inliner may fold its single-use functions into one body only 64 C blocks deep at a time, it builds with the native C compiler and runs (`docs/implementation.md` §4). A path through 6000 functions, each calling the next from 32 blocks deep, is rejected as too deep for the compiler's stack instead of overflowing it (§3.1). |
